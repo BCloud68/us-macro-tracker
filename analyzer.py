@@ -1,0 +1,520 @@
+"""
+Quantitative trend analyzer and bilingual (EN/KR) macro regime synthesizer.
+"""
+
+from datetime import datetime
+import numpy as np
+import pandas as pd
+
+
+def _detect_periods_per_year(s: pd.Series, freq: str) -> int:
+    f = (freq or "").lower()
+    if "quarter" in f:
+        return 4
+    if "month" in f:
+        return 12
+    if "week" in f:
+        return 52
+    return 252
+
+
+def transform_series(raw: pd.Series, cfg: dict) -> pd.Series:
+    """Apply indicator-specific transformation (YoY %, MoM diff, scaling)."""
+    if raw is None or raw.empty:
+        return pd.Series(dtype=float)
+    s = raw.dropna().sort_index().astype(float)
+    tf = cfg.get("transform", "level")
+    freq = cfg.get("freq", "Daily")
+
+    if tf == "yoy_pct":
+        p = _detect_periods_per_year(s, freq)
+        out = s.pct_change(periods=p) * 100.0
+        return out.dropna()
+    if tf == "mom_diff":
+        out = s.diff(1)
+        return out.dropna()
+    if tf == "scale_div_1e6":
+        return s / 1_000_000.0
+    if tf == "scale_div_1e3":
+        return s / 1_000.0
+    return s
+
+
+def _value_at_offset(s: pd.Series, target_dt: pd.Timestamp) -> float | None:
+    """Get the latest observation on or before target_dt."""
+    if s is None or s.empty:
+        return None
+    sub = s.loc[s.index <= target_dt]
+    if sub.empty:
+        return None
+    return float(sub.iloc[-1])
+
+
+def evaluate_signal(value: float | None, cfg: dict) -> str:
+    """Return 'green', 'yellow', 'red', or 'neutral' based on indicator rules."""
+    if value is None or np.isnan(value):
+        return "neutral"
+    mode = cfg.get("signal_mode", "pct_neutral")
+    th = cfg.get("thresholds", {})
+
+    if mode == "lower_better":
+        if value <= th.get("green_max", float("-inf")):
+            return "green"
+        if value <= th.get("yellow_max", float("inf")):
+            return "yellow"
+        return "red"
+
+    if mode == "higher_better":
+        if value >= th.get("green_min", float("inf")):
+            return "green"
+        if value >= th.get("yellow_min", float("-inf")):
+            return "yellow"
+        return "red"
+
+    if mode == "band":
+        if th.get("good_low", float("-inf")) <= value <= th.get("good_high", float("inf")):
+            return "green"
+        if th.get("warn_low", float("-inf")) <= value <= th.get("warn_high", float("inf")):
+            return "yellow"
+        return "red"
+
+    return "neutral"
+
+
+def _compute_metrics_for_series(s: pd.Series, cfg: dict) -> dict:
+    if s is None or s.empty:
+        return {
+            "latest": None,
+            "date": None,
+            "chg_1m": None,
+            "chg_3m": None,
+            "chg_1y": None,
+            "percentile": None,
+            "zscore": None,
+            "trend_dir": "flat",
+            "signal": "neutral",
+            "history_pts": [],
+        }
+
+    s = s.dropna().sort_index()
+    latest = float(s.iloc[-1])
+    last_dt = pd.Timestamp(s.index[-1])
+
+    v_1m = _value_at_offset(s, last_dt - pd.DateOffset(months=1))
+    v_3m = _value_at_offset(s, last_dt - pd.DateOffset(months=3))
+    v_1y = _value_at_offset(s, last_dt - pd.DateOffset(years=1))
+
+    # Avoid comparing identical point when monthly/quarterly series has lag
+    if v_1m == latest and len(s) >= 2:
+        v_1m = float(s.iloc[-2])
+
+    unit = cfg.get("unit", "")
+    # For price indices/commodities, show % change; for rates/YoY %/spreads, show diff
+    is_price_like = unit in ("pts", "$", "ratio", "$T", "$B") and cfg.get("transform", "level") == "level"
+
+    def calc_chg(old_val):
+        if old_val is None or np.isnan(old_val):
+            return None
+        if is_price_like and old_val != 0:
+            return ((latest - old_val) / abs(old_val)) * 100.0
+        return latest - old_val
+
+    chg_1m = calc_chg(v_1m)
+    chg_3m = calc_chg(v_3m)
+    chg_1y = calc_chg(v_1y)
+
+    # Historical percentile & z-score over last 10 years (or max available)
+    cutoff_10y = last_dt - pd.DateOffset(years=10)
+    win = s.loc[s.index >= cutoff_10y]
+    if len(win) < 12:
+        win = s
+
+    pct = float((win <= latest).mean() * 100.0) if len(win) > 0 else 50.0
+    std = float(win.std(ddof=0)) if len(win) > 1 else 0.0
+    zscore = float((latest - win.mean()) / std) if std > 1e-9 else 0.0
+
+    # Short-term trend arrow based on 3M (or 1M fallback)
+    ref = chg_3m if chg_3m is not None else chg_1m
+    if ref is None or abs(ref) < 1e-6:
+        trend_dir = "flat"
+    elif is_price_like:
+        trend_dir = "up" if ref > 1.0 else ("down" if ref < -1.0 else "flat")
+    else:
+        eps = 0.05 if unit in ("%", "%p") else (0.5 if unit in ("pts", "mos") else 5.0)
+        trend_dir = "up" if ref > eps else ("down" if ref < -eps else "flat")
+
+    # Downsample history for dashboard JSON so HTML stays fast and compact
+    hist = s.copy()
+    if len(hist) > 650:
+        hist = hist.resample("ME").last().dropna()
+    history_pts = [
+        {"d": pd.Timestamp(idx).strftime("%Y-%m-%d"), "v": round(float(val), 4)}
+        for idx, val in hist.items()
+    ]
+
+    return {
+        "latest": round(latest, 5),
+        "date": last_dt.strftime("%Y-%m-%d"),
+        "chg_1m": round(chg_1m, 4) if chg_1m is not None else None,
+        "chg_3m": round(chg_3m, 4) if chg_3m is not None else None,
+        "chg_1y": round(chg_1y, 4) if chg_1y is not None else None,
+        "chg_is_pct": is_price_like,
+        "percentile": round(pct, 1),
+        "zscore": round(zscore, 2),
+        "trend_dir": trend_dir,
+        "signal": evaluate_signal(latest, cfg),
+        "history_pts": history_pts,
+    }
+
+
+def analyze_all(
+    indicators: list[dict],
+    pillars: list[dict],
+    raw_series: dict[str, pd.Series],
+    pe_info: tuple[float | None, str],
+) -> tuple[dict, dict, dict, dict]:
+    """
+    Returns:
+      results_by_id: dict[id, rich indicator snapshot + history_pts]
+      series_by_id:  dict[id, transformed pandas Series for Excel]
+      pillar_scores: dict[pillar_id, summary dict]
+      brief:         bilingual overall regime summary
+    """
+    series_by_id: dict[str, pd.Series] = {}
+    results_by_id: dict[str, dict] = {}
+
+    # 1. Transform direct FRED/Yahoo series
+    for cfg in indicators:
+        iid = cfg["id"]
+        src = cfg["source"]
+        if src in ("fred", "yahoo"):
+            raw = raw_series.get(iid)
+            series_by_id[iid] = transform_series(raw, cfg) if raw is not None else pd.Series(dtype=float)
+
+    # 2. Compute derived series
+    # 2a. Market Breadth: RSP / SPY
+    rsp = raw_series.get("AUX_RSP")
+    spy = raw_series.get("AUX_SPY")
+    if rsp is not None and spy is not None and not rsp.empty and not spy.empty:
+        df_rs = pd.concat([rsp.rename("rsp"), spy.rename("spy")], axis=1).dropna()
+        if not df_rs.empty:
+            series_by_id["RSP_SPY_RATIO"] = df_rs["rsp"] / df_rs["spy"]
+
+    # 2b. Copper / Gold Ratio
+    copper = raw_series.get("AUX_COPPER")
+    gold = raw_series.get("GOLD")
+    if copper is not None and gold is not None and not copper.empty and not gold.empty:
+        df_cg = pd.concat([copper.rename("cu"), gold.rename("au")], axis=1).dropna()
+        if not df_cg.empty:
+            series_by_id["COPPER_GOLD"] = (df_cg["cu"] / df_cg["au"]) * 1.0
+
+    # 2c. Buffett Indicator proxy: Wilshire 5000 / Nominal GDP (%)
+    # Scale note: Wilshire 5000 index points roughly match $B market cap (1 pt ~ $1.0B–$1.05B)
+    w_s = raw_series.get("AUX_WILSHIRE_FRED")
+    if w_s is None or w_s.empty:
+        w_s = raw_series.get("AUX_WILSHIRE")
+    gdp_s = raw_series.get("AUX_NOM_GDP")
+    if w_s is not None and gdp_s is not None and not w_s.empty and not gdp_s.empty:
+        w_q = w_s.resample("QE").last().dropna()
+        g_q = gdp_s.resample("QE").last().dropna()
+        df_b = pd.concat([w_q.rename("w"), g_q.rename("g")], axis=1).ffill().dropna()
+        if not df_b.empty:
+            # Wilshire index points are ~1x US market cap in $B (approx), FRED GDP is in $B
+            series_by_id["BUFFETT_PROXY"] = (df_b["w"] / df_b["g"]) * 100.0
+
+    # 2d. S&P 500 P/E (current snapshot) & Implied ERP
+    pe_val, pe_note = pe_info
+    dgs10_s = series_by_id.get("DGS10", pd.Series(dtype=float))
+    dgs10_latest = float(dgs10_s.iloc[-1]) if not dgs10_s.empty else None
+
+    # 3. Build rich result dict for every indicator
+    for cfg in indicators:
+        iid = cfg["id"]
+        if iid == "SP500_FWD_PE":
+            metrics = {
+                "latest": round(pe_val, 2) if pe_val is not None else None,
+                "date": datetime.now().strftime("%Y-%m-%d") if pe_val is not None else None,
+                "chg_1m": None,
+                "chg_3m": None,
+                "chg_1y": None,
+                "chg_is_pct": False,
+                "percentile": None,
+                "zscore": None,
+                "trend_dir": "flat",
+                "signal": evaluate_signal(pe_val, cfg),
+                "history_pts": [],
+                "source_note": pe_note,
+            }
+        elif iid == "ERP":
+            erp_val = None
+            if pe_val and pe_val > 0 and dgs10_latest is not None:
+                earnings_yield = (1.0 / pe_val) * 100.0
+                erp_val = earnings_yield - dgs10_latest
+            metrics = {
+                "latest": round(erp_val, 2) if erp_val is not None else None,
+                "date": datetime.now().strftime("%Y-%m-%d") if erp_val is not None else None,
+                "chg_1m": None,
+                "chg_3m": None,
+                "chg_1y": None,
+                "chg_is_pct": False,
+                "percentile": None,
+                "zscore": None,
+                "trend_dir": "flat",
+                "signal": evaluate_signal(erp_val, cfg),
+                "history_pts": [],
+                "source_note": "Earnings Yield (1/PE) − 10Y Treasury Yield",
+            }
+        else:
+            metrics = _compute_metrics_for_series(series_by_id.get(iid, pd.Series(dtype=float)), cfg)
+
+        results_by_id[iid] = {**cfg, **metrics}
+
+    # 4. Score each pillar
+    pillar_scores = {}
+    score_map = {"green": 2, "yellow": 1, "red": 0}
+    for p in pillars:
+        pid = p["id"]
+        items = [r for r in results_by_id.values() if r["pillar"] == pid and r["signal"] in score_map]
+        if items:
+            avg = sum(score_map[x["signal"]] for x in items) / (2.0 * len(items)) * 100.0
+            status = "green" if avg >= 68 else ("yellow" if avg >= 42 else "red")
+            counts = {
+                "green": sum(1 for x in items if x["signal"] == "green"),
+                "yellow": sum(1 for x in items if x["signal"] == "yellow"),
+                "red": sum(1 for x in items if x["signal"] == "red"),
+            }
+        else:
+            avg = 50.0
+            status = "neutral"
+            counts = {"green": 0, "yellow": 0, "red": 0}
+        pillar_scores[pid] = {
+            **p,
+            "score": round(avg, 0),
+            "status": status,
+            "counts": counts,
+            "total_indicators": sum(1 for r in results_by_id.values() if r["pillar"] == pid),
+        }
+
+    # 5. Synthesize bilingual Macro Regime Brief
+    brief = _build_bilingual_brief(results_by_id, pillar_scores)
+    return results_by_id, series_by_id, pillar_scores, brief
+
+
+def _fmt(r: dict, default="N/A") -> str:
+    v = r.get("latest")
+    if v is None:
+        return default
+    dec = r.get("decimals", 2)
+    unit = r.get("unit", "")
+    num = f"{v:,.{dec}f}"
+    if unit == "$":
+        return f"${num}"
+    if unit in ("$T", "$B"):
+        return f"${num}{unit[1:]}"
+    if unit in ("%", "%p", "x"):
+        return f"{num}{unit}"
+    return f"{num} {unit}".strip()
+
+
+def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
+    scored = [p["score"] for p in pillar_scores.values() if p["status"] != "neutral"]
+    overall_score = round(sum(scored) / len(scored), 0) if scored else 50.0
+
+    cpi = results.get("CPI_YOY", {})
+    core_pce = results.get("CORE_PCE_YOY", {})
+    gdp = results.get("REAL_GDP_YOY", {})
+    unrate = results.get("UNRATE", {})
+    icsa = results.get("ICSA", {})
+    dgs10 = results.get("DGS10", {})
+    spread = results.get("T10Y2Y", {})
+    real10 = results.get("DFII10", {})
+    hy = results.get("HY_SPREAD", {})
+    vix = results.get("VIX", {})
+    erp = results.get("ERP", {})
+    pe = results.get("SP500_FWD_PE", {})
+    buffett = results.get("BUFFETT_PROXY", {})
+    gold = results.get("GOLD", {})
+
+    # Regime classification
+    gdp_v = gdp.get("latest")
+    pce_v = core_pce.get("latest")
+    hy_v = hy.get("latest")
+
+    if hy_v is not None and hy_v >= 5.0:
+        regime_en = "Credit Stress / Defensive Watch"
+        regime_kr = "신용 경색 경계 / 방어 국면"
+        regime_color = "red"
+    elif gdp_v is not None and pce_v is not None:
+        if gdp_v >= 2.0 and pce_v <= 2.6:
+            regime_en = "Soft Landing / Balanced Expansion"
+            regime_kr = "연착륙 / 균형 확장 국면"
+            regime_color = "green"
+        elif gdp_v >= 1.5 and pce_v > 2.6:
+            regime_en = "Expansion with Sticky Inflation"
+            regime_kr = "경기 확장 + 물가 고착(끈적한 인플레)"
+            regime_color = "yellow"
+        elif gdp_v < 1.5 and pce_v > 2.6:
+            regime_en = "Stagflation Risk Watch"
+            regime_kr = "스태그플레이션 경계"
+            regime_color = "red"
+        else:
+            regime_en = "Disinflationary Slowdown"
+            regime_kr = "물가 둔화 속 경기 감속"
+            regime_color = "yellow"
+    else:
+        regime_en = "Mixed / Transition Regime"
+        regime_kr = "혼조 / 전환 국면"
+        regime_color = "yellow"
+
+    # Build concise bullets (EN & KR)
+    bullets_en = [
+        f"Growth & Inflation: Real GDP YoY is {_fmt(gdp)}, while Headline CPI is {_fmt(cpi)} and the Fed's preferred Core PCE is {_fmt(core_pce)}.",
+        f"Labor Market: Unemployment stands at {_fmt(unrate)} with weekly initial jobless claims at {_fmt(icsa)} (watch >250k–300k for cooling).",
+        f"Rates & Curve: 10Y Treasury yields {_fmt(dgs10)}, 10Y–2Y spread is {_fmt(spread)}, and 10Y Real Yield (TIPS) is {_fmt(real10)}.",
+        f"Credit & Stress: High-Yield credit spreads are {_fmt(hy)} and VIX is {_fmt(vix)} — {'credit markets are calm.' if (hy_v or 0) < 4.0 else 'elevated credit caution.'}",
+        f"Valuation & Gold: S&P 500 P/E sits near {_fmt(pe)} (implied ERP {_fmt(erp)}), Buffett Indicator proxy is {_fmt(buffett)}, and Gold trades near {_fmt(gold)}.",
+    ]
+
+    bullets_kr = [
+        f"성장 및 물가: 실질 GDP(전년비)는 {_fmt(gdp)}, 헤드라인 CPI는 {_fmt(cpi)}, 연준 핵심 지표인 근원 PCE는 {_fmt(core_pce)}입니다.",
+        f"고용 시장: 실업률은 {_fmt(unrate)}, 주간 신규 실업수당 청구는 {_fmt(icsa)} 수준입니다 (25만~30만 건 상향 돌파 여부 주시).",
+        f"금리 및 곡선: 미국 국채 10년물 금리는 {_fmt(dgs10)}, 장단기 금리차(10Y-2Y)는 {_fmt(spread)}, 10년 실질금리(TIPS)는 {_fmt(real10)}입니다.",
+        f"신용 및 변동성: 하이일드 스프레드는 {_fmt(hy)}, VIX 지수는 {_fmt(vix)}로 {'신용시장은 비교적 안정적입니다.' if (hy_v or 0) < 4.0 else '신용 위험에 대한 경계가 필요합니다.'}",
+        f"밸류에이션 및 금: S&P 500 PER은 {_fmt(pe)} (주식위험프리미엄 ERP {_fmt(erp)}), 버핏 지수는 {_fmt(buffett)}, 금 가격은 {_fmt(gold)} 부근입니다.",
+    ]
+
+    # Simple tactical takeaways for Stocks / Bonds / Gold
+    erp_v = erp.get("latest")
+    eq_note_en = (
+        "Rich valuations (low ERP) favor disciplined diversification & quality cash-flow stocks over chasing momentum."
+        if (erp_v is not None and erp_v < 1.0)
+        else "Reasonable risk/reward supports core equity exposure; monitor breadth (RSP/SPY) and HY spreads."
+    )
+    eq_note_kr = (
+        "높은 밸류에이션(낮은 ERP) 구간이므로 추격 매수보다 현금흐름이 탄탄한 우량주 및 분산 투자가 유리합니다."
+        if (erp_v is not None and erp_v < 1.0)
+        else "적정 수준의 위험보상 구간으로 핵심 주식 비중 유지가 유효하며, 시장 폭(RSP/SPY)과 하이일드 스프레드를 함께 점검하세요."
+    )
+
+    bond_note_en = (
+        f"With 10Y yields at {_fmt(dgs10)} and real yields at {_fmt(real10)}, intermediate/individual Treasuries offer attractive income and recession ballast."
+        if (dgs10.get("latest") or 0) >= 3.8
+        else "Lower Treasury yields offer less income cushion; balance duration carefully against inflation risks."
+    )
+    bond_note_kr = (
+        f"국채 10년물({_fmt(dgs10)})과 실질금리({_fmt(real10)}) 수준을 고려할 때 중기채 또는 만기보유 개별 국채는 매력적인 이자와 침체 방어 수단이 됩니다."
+        if (dgs10.get("latest") or 0) >= 3.8
+        else "국채 금리 쿠션이 낮으므로 인플레이션 재반등 위험을 고려해 듀레이션을 신중히 조절하세요."
+    )
+
+    gold_note_en = "High federal debt/GDP trends support holding a strategic Gold allocation as a long-term fiscal & inflation hedge."
+    gold_note_kr = "높은 GDP 대비 연방 부채 비율을 감안할 때 금은 장기 재정·인플레이션 리스크 헤지 자산으로 유효합니다."
+
+    return {
+        "overall_score": overall_score,
+        "regime_en": regime_en,
+        "regime_kr": regime_kr,
+        "regime_color": regime_color,
+        "bullets_en": bullets_en,
+        "bullets_kr": bullets_kr,
+        "asset_views": [
+            {"asset_en": "US Equities", "asset_kr": "미국 주식", "note_en": eq_note_en, "note_kr": eq_note_kr},
+            {"asset_en": "Treasuries & Bonds", "asset_kr": "국채 및 채권", "note_en": bond_note_en, "note_kr": bond_note_kr},
+            {"asset_en": "Gold & Real Assets", "asset_kr": "금 및 실물자산", "note_en": gold_note_en, "note_kr": gold_note_kr},
+        ],
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def build_two_month_calendar(official_releases: list[dict]) -> list[dict]:
+    """
+    Build structured Current Month and Next Month release schedules automatically
+    anchored to today's date, combining official Fed/BLS/BEA dates with recurring
+    weekly Initial Jobless Claims (Thursdays) and ISM PMI (1st & 3rd business days).
+    """
+    import calendar as _cal
+    from datetime import date
+
+    today = date.today()
+    months_to_build = [
+        (today.year, today.month),
+        (today.year + (1 if today.month == 12 else 0), 1 if today.month == 12 else today.month + 1),
+    ]
+
+    official_by_ym = {}
+    for ev in official_releases:
+        ym = ev["date"][:7]
+        official_by_ym.setdefault(ym, []).append(ev)
+
+    out = []
+    for y, m in months_to_build:
+        ym_key = f"{y:04d}-{m:02d}"
+        month_label_en = date(y, m, 1).strftime("%B %Y")
+        month_label_kr = f"{y}년 {m}월"
+        events = []
+
+        # 1. Official Fed / BLS / BEA dates
+        for ev in official_by_ym.get(ym_key, []):
+            events.append(dict(ev))
+
+        # 2. Recurring business-day & Thursday dates
+        num_days = _cal.monthrange(y, m)[1]
+        biz_days = []
+        thursdays = []
+        for d in range(1, num_days + 1):
+            dt = date(y, m, d)
+            wd = dt.weekday()
+            # Skip Jan 1 New Year's Day & Dec 25 Christmas
+            if (m == 1 and d == 1) or (m == 12 and d == 25):
+                continue
+            if wd < 5:
+                biz_days.append(dt)
+            if wd == 3:
+                thursdays.append(dt)
+
+        if len(biz_days) >= 1:
+            events.append({
+                "date": biz_days[0].strftime("%Y-%m-%d"),
+                "time": "10:00 ET",
+                "event_en": "ISM Manufacturing PMI (Est. 1st Biz Day)",
+                "event_kr": "ISM 제조업 PMI (매월 첫 영업일)",
+                "impact": "Medium-High",
+                "source": "ISM",
+            })
+        if len(biz_days) >= 3:
+            events.append({
+                "date": biz_days[2].strftime("%Y-%m-%d"),
+                "time": "10:00 ET",
+                "event_en": "ISM Services PMI (Est. 3rd Biz Day)",
+                "event_kr": "ISM 서비스업 PMI (매월 3번째 영업일)",
+                "impact": "Medium-High",
+                "source": "ISM",
+            })
+        for th in thursdays:
+            events.append({
+                "date": th.strftime("%Y-%m-%d"),
+                "time": "08:30 ET",
+                "event_en": "Initial Jobless Claims (Weekly)",
+                "event_kr": "주간 신규 실업수당 청구 건수",
+                "impact": "Medium",
+                "source": "DOL",
+            })
+
+        # Sort chronologically and tag Past / Today / Upcoming
+        events.sort(key=lambda x: (x["date"], x["time"]))
+        today_str = today.strftime("%Y-%m-%d")
+        for ev in events:
+            if ev["date"] < today_str:
+                ev["status"] = "past"
+            elif ev["date"] == today_str:
+                ev["status"] = "today"
+            else:
+                ev["status"] = "upcoming"
+
+        out.append({
+            "ym": ym_key,
+            "label_en": month_label_en,
+            "label_kr": month_label_kr,
+            "events": events,
+        })
+    return out

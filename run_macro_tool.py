@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+One-command runner for the independent US Macro & Market Trend Tracker.
+Generates both:
+  - output/macro_dashboard.html  (interactive bilingual dashboard)
+  - output/us_macro_data.xlsx    (paired 7-tab Excel workbook with glossary)
+
+Usage:
+  python3 run_macro_tool.py              # uses 12h cache when fresh
+  python3 run_macro_tool.py --no-cache   # forces fresh live download
+  python3 run_macro_tool.py --open       # opens dashboard in browser when done
+"""
+
+import argparse
+import os
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from indicators import (
+    AUX_SERIES,
+    CALENDAR_EVENTS,
+    CHART_OVERLAYS,
+    INDICATORS,
+    NEWS_FEEDS,
+    OFFICIAL_RELEASES,
+    PILLARS,
+)
+from data_fetcher import (
+    fetch_fred_series,
+    fetch_rss_news,
+    fetch_sp500_pe_best_effort,
+    fetch_yahoo_series,
+)
+from analyzer import analyze_all, build_two_month_calendar
+from excel_builder import build_excel
+from dashboard_builder import build_dashboard
+
+
+def main():
+    parser = argparse.ArgumentParser(description="US Macro & Market Trend Tracker")
+    parser.add_argument("--no-cache", action="store_true", help="Force fresh download from FRED/Yahoo/RSS")
+    parser.add_argument("--open", action="store_true", help="Open the dashboard HTML in your default browser")
+    args = parser.parse_args()
+
+    use_cache = not args.no_cache
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    out_dir = os.path.join(base_dir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+
+    print("=== US Macro & Market Trend Tracker ===")
+    print(f"Fetching indicators ({'cached if fresh' if use_cache else 'forced live refresh'})...\n")
+
+    raw_series = {}
+    ok_count = 0
+    fail_list = []
+
+    def _fetch_one(cfg):
+        iid = cfg["id"]
+        src = cfg["source"]
+        sym = cfg["symbol"]
+        s = fetch_fred_series(sym, use_cache=use_cache) if src == "fred" else fetch_yahoo_series(sym, use_cache=use_cache)
+        if (s is None or s.empty) and cfg.get("fallback_source"):
+            fb_src = cfg["fallback_source"]
+            fb_sym = cfg["fallback_symbol"]
+            s = fetch_fred_series(fb_sym, use_cache=use_cache) if fb_src == "fred" else fetch_yahoo_series(fb_sym, use_cache=use_cache)
+        return iid, s
+
+    direct_cfgs = [c for c in INDICATORS if c["source"] in ("fred", "yahoo")]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(_fetch_one, cfg): cfg["id"] for cfg in direct_cfgs}
+        aux_futures = {
+            pool.submit(
+                lambda a: (
+                    a["id"],
+                    fetch_fred_series(a["symbol"], use_cache=use_cache)
+                    if a["source"] == "fred"
+                    else fetch_yahoo_series(a["symbol"], use_cache=use_cache),
+                ),
+                aux,
+            ): aux["id"]
+            for aux in AUX_SERIES
+        }
+        pe_future = pool.submit(fetch_sp500_pe_best_effort, use_cache)
+        news_future = pool.submit(fetch_rss_news, NEWS_FEEDS, 5, use_cache)
+
+        fetched_map = {}
+        for fut in as_completed(futures):
+            iid, s = fut.result()
+            fetched_map[iid] = s
+
+        for fut in as_completed(aux_futures):
+            aid, s = fut.result()
+            if s is not None and not s.empty:
+                raw_series[aid] = s
+
+        pe_info = pe_future.result()
+        news = news_future.result()
+
+    for cfg in direct_cfgs:
+        iid = cfg["id"]
+        s = fetched_map.get(iid)
+        if s is not None and not s.empty:
+            raw_series[iid] = s
+            ok_count += 1
+            print(f"  [OK] {iid:<22} ({len(s):>5} pts, latest {str(s.index[-1])[:10]})")
+        else:
+            fail_list.append(iid)
+            print(f"  [--] {iid:<22} (unavailable)")
+
+    print(f"\n  S&P 500 P/E: {pe_info[0]} ({pe_info[1]})")
+    print(f"  News headlines fetched: {len(news)}")
+
+    print("\nAnalyzing trends, 2-month calendar, and bilingual regime brief...")
+    results_by_id, series_by_id, pillar_scores, brief = analyze_all(
+        INDICATORS, PILLARS, raw_series, pe_info
+    )
+    monthly_calendar = build_two_month_calendar(OFFICIAL_RELEASES)
+
+    excel_path = os.path.join(out_dir, "us_macro_data.xlsx")
+    dash_path = os.path.join(out_dir, "macro_dashboard.html")
+
+    print("Building Excel workbook...")
+    build_excel(
+        excel_path,
+        PILLARS,
+        INDICATORS,
+        results_by_id,
+        series_by_id,
+        pillar_scores,
+        brief,
+        news,
+        CALENDAR_EVENTS,
+        monthly_calendar=monthly_calendar,
+    )
+
+    print("Building interactive HTML dashboard...")
+    build_dashboard(
+        dash_path,
+        PILLARS,
+        results_by_id,
+        pillar_scores,
+        brief,
+        CHART_OVERLAYS,
+        news,
+        CALENDAR_EVENTS,
+        monthly_calendar=monthly_calendar,
+    )
+
+    print("Syncing docs/ folder for GitHub Pages...")
+    import shutil
+    docs_dir = os.path.join(base_dir, "docs")
+    os.makedirs(docs_dir, exist_ok=True)
+    shutil.copy2(dash_path, os.path.join(docs_dir, "index.html"))
+    shutil.copy2(excel_path, os.path.join(docs_dir, "us_macro_data.xlsx"))
+    with open(os.path.join(docs_dir, ".nojekyll"), "w", encoding="utf-8") as f:
+        f.write("")
+
+    print("\n=== DONE ===")
+    print(f"Direct series loaded : {ok_count}")
+    if fail_list:
+        print(f"Unavailable series   : {', '.join(fail_list)}")
+    print(f"Regime               : {brief['regime_en']} ({brief['regime_kr']}) | Score: {int(brief['overall_score'])}/100")
+    print(f"Dashboard HTML       : {dash_path}")
+    print(f"Paired Excel Workbook: {excel_path}")
+    print(f"GitHub Pages Bundle  : {os.path.join(docs_dir, 'index.html')}")
+
+    if args.open:
+        webbrowser.open(f"file://{dash_path}")
+
+
+if __name__ == "__main__":
+    main()
