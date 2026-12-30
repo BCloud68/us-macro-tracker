@@ -191,7 +191,7 @@ def build_dashboard(
   .event-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }}
   .event-chip {{ font-size: 0.74rem; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: #e2e8f0; display: inline-flex; align-items: center; gap: 5px; }}
   .event-dot {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
-  .delta-bar {{ display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 10px 0 4px; padding: 10px 12px; border-radius: 10px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.82rem; }}
+  .delta-bar {{ display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.82rem; }}
   .delta-bar.open {{ display: flex; }}
   .delta-rows {{ display: flex; flex-direction: column; gap: 4px; flex: 1; }}
   .delta-row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
@@ -359,8 +359,8 @@ def build_dashboard(
     <div class="card">
       <div class="controls">
         <select id="chartMode">
-          <option value="overlay">Dual-Axis Preset (핵심 비교 차트)</option>
-          <option value="single">Single / Custom Compare (개별 · 2~3개 비교)</option>
+          <option value="overlay">Preset Compare (핵심 비교 차트)</option>
+          <option value="single">Single / Compare 2 (개별 · 2개 비교)</option>
         </select>
         <select id="overlaySelect"></select>
         <select id="singleSelect" style="display:none;"></select>
@@ -368,7 +368,8 @@ def build_dashboard(
           <button class="pill-btn" id="btnDelta" title="Click any 2 points on the chart to measure change (Delta)">📏 Delta</button>
           <button class="pill-btn active" id="btnEvents" title="Toggle major historical US market events">📌 Events: ON</button>
           <button class="pill-btn" id="btnLog" title="Toggle logarithmic Y-axis (best for long-term MAX charts)">Log Scale</button>
-          <button class="pill-btn" id="btnNormalize" style="display:none;" title="Normalize all compared series to 100 at start">Index=100</button>
+          <button class="pill-btn" id="btnAxisMode" style="display:none;" title="Switch between Same Scale (shared Y-axis) and Dual Axis (Left / Right)">⚖️ Same Scale</button>
+          <button class="pill-btn" id="btnNormalize" style="display:none;" title="Normalize both series to 100 at start">Index=100</button>
           <span style="width:6px;"></span>
           <button class="pill-btn" data-range="1d">1D</button>
           <button class="pill-btn" data-range="3m">3M</button>
@@ -381,16 +382,15 @@ def build_dashboard(
         </div>
       </div>
       <div id="compareRow" class="compare-row">
-        <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Compare (Optional):</span>
+        <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Compare with (Optional):</span>
         <select id="compareSelect2"></select>
-        <select id="compareSelect3"></select>
       </div>
       <div id="chartNote" style="font-size:0.84rem;color:#cbd5e1;margin-top:4px;"></div>
       <div id="thresholdPills" class="th-pills"></div>
-      <div id="deltaBar" class="delta-bar"></div>
       <div class="chart-box">
         <canvas id="mainChart"></canvas>
       </div>
+      <div id="deltaBar" class="delta-bar"></div>
       <div id="eventStrip" class="event-strip" style="display:none;"></div>
     </div>
   </section>
@@ -444,6 +444,8 @@ let activeRange = "5y";
 let showEvents = true;
 let useLogScale = false;
 let useNormalized = false;
+let axisOverride = "auto";
+let lastSharedScale = false;
 let deltaMode = false;
 let deltaA = null;
 let deltaB = null;
@@ -766,9 +768,7 @@ function populateFilters() {{
   if (withHist.some(x => x.id === "SP500")) s1.value = "SP500";
 
   document.getElementById("compareSelect2").innerHTML =
-    `<option value="">+ Compare #2 (Optional / 비교 지표 2)</option>` + indOpts;
-  document.getElementById("compareSelect3").innerHTML =
-    `<option value="">+ Compare #3 (Optional / 비교 지표 3)</option>` + indOpts;
+    `<option value="">+ Compare with 2nd Indicator (Optional / 비교 지표 선택)</option>` + indOpts;
 }}
 
 function renderMatrix() {{
@@ -1026,6 +1026,28 @@ function handleChartClick(evt, elements, chart) {{
   chart.update("none");
 }}
 
+function shouldShareScale(indA, indB, valsA, valsB) {{
+  if (!indA || !indB) return false;
+  const normUnit = (u) => (u === "%" || u === "%p") ? "%" : (u || "");
+  const uA = normUnit(indA.unit), uB = normUnit(indB.unit);
+  if (!uA || uA !== uB) return false;
+  if (uA === "%") return true;
+  const absMax = (arr) => {{
+    const valid = (arr || []).filter(v => v !== null && v !== undefined && !Number.isNaN(v)).map(Math.abs);
+    return valid.length ? Math.max(...valid) : 0;
+  }};
+  const mA = absMax(valsA), mB = absMax(valsB);
+  if (mA <= 0 || mB <= 0) return true;
+  return (Math.max(mA, mB) / Math.min(mA, mB)) <= 4.0;
+}}
+
+function updateAxisModeButton(btn, visible, shared) {{
+  btn.style.display = visible ? "inline-block" : "none";
+  if (!visible) return;
+  btn.classList.toggle("active", shared);
+  btn.textContent = shared ? "⚖️ Same Scale" : "⇄ Dual Axis";
+}}
+
 function renderChart() {{
   deltaA = null;
   deltaB = null;
@@ -1035,6 +1057,7 @@ function renderChart() {{
   document.getElementById("compareRow").classList.toggle("open", mode === "single");
 
   const btnNorm = document.getElementById("btnNormalize");
+  const btnAxis = document.getElementById("btnAxisMode");
   const ctx = document.getElementById("mainChart").getContext("2d");
   if (chartInstance) chartInstance.destroy();
 
@@ -1045,14 +1068,14 @@ function renderChart() {{
   if (mode === "single") {{
     const id1 = document.getElementById("singleSelect").value;
     const id2 = document.getElementById("compareSelect2").value;
-    const id3 = document.getElementById("compareSelect3").value;
-    const selectedIds = [id1, id2, id3].filter((v, i, a) => v && a.indexOf(v) === i);
+    const selectedIds = [id1, id2].filter((v, i, a) => v && a.indexOf(v) === i);
     const inds = selectedIds.map(id => DATA.indicators.find(x => x.id === id)).filter(Boolean);
     if (!inds.length) return;
 
     // Single indicator mode
     if (inds.length === 1) {{
       btnNorm.style.display = "none";
+      updateAxisModeButton(btnAxis, false, false);
       const ind = inds[0];
       const {{ pts, isIntraday }} = getSeriesPoints(ind, activeRange);
       const labels = pts.map(p => p.d);
@@ -1111,14 +1134,13 @@ function renderChart() {{
         }},
       }});
     }} else {{
-      // Custom Multi-Indicator Comparison (2 or 3 indicators)
+      // 2-Indicator Custom Comparison (Smart Same-Scale vs Dual-Axis + optional Index=100)
       btnNorm.style.display = "inline-block";
-      const forceNorm = inds.length >= 3;
-      const normActive = forceNorm || useNormalized;
+      const normActive = useNormalized;
       btnNorm.classList.toggle("active", normActive);
-      btnNorm.textContent = forceNorm ? "Index=100 (3-Series)" : (normActive ? "Index=100: ON" : "Index=100");
+      btnNorm.textContent = normActive ? "Index=100: ON" : "Index=100";
 
-      const colors = ["#38bdf8", "#f59e0b", "#a78bfa"];
+      const colors = ["#38bdf8", "#f59e0b"];
       const maps = inds.map(ind => {{
         const {{ pts }} = getSeriesPoints(ind, activeRange);
         return new Map(pts.map(p => [keyOf(p.d), p.v]));
@@ -1134,10 +1156,22 @@ function renderChart() {{
       const visEvents = getVisibleEvents(xKeys);
       renderEventStrip(visEvents);
 
+      const d0 = xKeys.map(m => maps[0].has(m) ? maps[0].get(m) : null);
+      const d1 = xKeys.map(m => maps[1].has(m) ? maps[1].get(m) : null);
+      const autoShared = shouldShareScale(inds[0], inds[1], d0, d1);
+      const sharedScale = !normActive && (axisOverride === "auto" ? autoShared : axisOverride === "shared");
+      lastSharedScale = sharedScale;
+      updateAxisModeButton(btnAxis, !normActive, sharedScale);
+
+      const modeNote = normActive
+        ? `<em>Normalized to 100 at ${{xKeys[0] || "start"}} (상대 비교 지수=100)</em>`
+        : (sharedScale
+          ? `<em>Same Scale / Shared Y-Axis (${{inds[0].unit}}, 동일 축 비교)</em>`
+          : `<em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
       document.getElementById("chartNote").innerHTML =
-        `<strong>Custom Comparison (${{inds.length}} Indicators):</strong> ` +
+        `<strong>Compare 2 Indicators:</strong> ` +
         inds.map((x, idx) => `<span style="color:${{colors[idx]}};font-weight:700;">${{x.name_en}}</span>`).join(" vs. ") +
-        (normActive ? ` — <em>Normalized to 100 at ${{xKeys[0] || "start"}} (상대 비교 지수=100)</em>` : ` — <em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
+        ` — ` + modeNote;
 
       let datasets = [];
       let combinedLines = [];
@@ -1146,9 +1180,9 @@ function renderChart() {{
       }};
 
       if (normActive) {{
-        pillsEl.innerHTML = `<span class="th-pill neutral">Index = 100 at ${{xKeys[0] || "start"}} — compares relative % performance across ${{inds.length}} indicators</span>`;
+        pillsEl.innerHTML = `<span class="th-pill neutral">Index = 100 at ${{xKeys[0] || "start"}} — compares relative % performance</span>`;
         datasets = inds.map((ind, idx) => {{
-          const raw = xKeys.map(m => maps[idx].has(m) ? maps[idx].get(m) : null);
+          const raw = idx === 0 ? d0 : d1;
           const base = raw.find(v => v !== null && v !== 0);
           const normVals = raw.map(v => (v !== null && base) ? Number(((v / base) * 100).toFixed(2)) : null);
           return {{
@@ -1169,6 +1203,21 @@ function renderChart() {{
           ticks: {{ color: "#e2e8f0" }},
           grid: {{ color: "rgba(148,163,184,0.1)" }},
         }};
+      }} else if (sharedScale) {{
+        const lTh = getThresholdLines(inds[0], "y", inds[0].name_en.split(" ")[0]);
+        const rTh = getThresholdLines(inds[1], "y", inds[1].name_en.split(" ")[0]);
+        combinedLines = [...lTh.lines, ...rTh.lines];
+        const combinedPills = [...lTh.pills, ...rTh.pills];
+        pillsEl.innerHTML = combinedPills.length
+          ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
+          : `<span class="th-pill neutral">Shared Y-Axis (${{inds[0].unit}}) — direct level &amp; spread comparison</span>`;
+
+        datasets = [
+          {{ label: `${{inds[0].name_en}} (${{inds[0].unit}})`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[1].name_en}} (${{inds[1].unit}})`, data: d1, yAxisID: "y", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+        ];
+        const bothVals = d0.concat(d1);
+        scalesCfg.y = {{ type: (useLogScale && canUseLog(bothVals)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#e2e8f0" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
       }} else {{
         const lTh = getThresholdLines(inds[0], "y", "(L)");
         const rTh = getThresholdLines(inds[1], "y1", "(R)");
@@ -1176,10 +1225,8 @@ function renderChart() {{
         const combinedPills = [...lTh.pills, ...rTh.pills];
         pillsEl.innerHTML = combinedPills.length
           ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
-          : `<span class="th-pill neutral">Dual-Axis Custom Compare — click Index=100 for relative % growth comparison</span>`;
+          : `<span class="th-pill neutral">Dual-Axis Compare — click Index=100 for relative % growth comparison</span>`;
 
-        const d0 = xKeys.map(m => maps[0].has(m) ? maps[0].get(m) : null);
-        const d1 = xKeys.map(m => maps[1].has(m) ? maps[1].get(m) : null);
         datasets = [
           {{ label: `${{inds[0].name_en}} (L)`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
           {{ label: `${{inds[1].name_en}} (R)`, data: d1, yAxisID: "y1", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
@@ -1206,7 +1253,7 @@ function renderChart() {{
       }});
     }}
   }} else {{
-    // Preset Dual-Axis Overlay mode
+    // Preset Compare mode (Auto Same-Scale for compatible units, Dual-Axis otherwise)
     btnNorm.style.display = "none";
     const oid = document.getElementById("overlaySelect").value;
     const ov = DATA.overlays.find(x => x.id === oid);
@@ -1214,15 +1261,6 @@ function renderChart() {{
     const left = DATA.indicators.find(x => x.id === ov.left_id);
     const right = DATA.indicators.find(x => x.id === ov.right_id);
     if (!left || !right) return;
-    document.getElementById("chartNote").innerHTML = bi(ov.note_en, ov.note_kr);
-
-    const lTh = getThresholdLines(left, "y", "(L)");
-    const rTh = getThresholdLines(right, "y1", "(R)");
-    const combinedLines = [...lTh.lines, ...rTh.lines];
-    const combinedPills = [...lTh.pills, ...rTh.pills];
-    pillsEl.innerHTML = combinedPills.length
-      ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
-      : `<span class="th-pill neutral">Overlay comparison — switch to Single / Custom Compare for 2~3 indicators</span>`;
 
     const lPts = getSeriesPoints(left, activeRange).pts;
     const rPts = getSeriesPoints(right, activeRange).pts;
@@ -1234,32 +1272,47 @@ function renderChart() {{
 
     const dL = xKeys.map(m => lMap.has(m) ? lMap.get(m) : null);
     const dR = xKeys.map(m => rMap.has(m) ? rMap.get(m) : null);
+    const autoShared = shouldShareScale(left, right, dL, dR);
+    const sharedScale = axisOverride === "auto" ? autoShared : axisOverride === "shared";
+    lastSharedScale = sharedScale;
+    updateAxisModeButton(btnAxis, true, sharedScale);
+
+    const scaleTag = sharedScale
+      ? ` <span style="color:var(--accent);font-size:0.78rem;">[Same Scale / 동일 축]</span>`
+      : ` <span style="color:var(--muted);font-size:0.78rem;">[Dual Axis / 이중 축]</span>`;
+    document.getElementById("chartNote").innerHTML = bi(ov.note_en, ov.note_kr) + scaleTag;
+
+    const lTh = sharedScale ? getThresholdLines(left, "y", left.name_en.split(" ")[0]) : getThresholdLines(left, "y", "(L)");
+    const rTh = sharedScale ? getThresholdLines(right, "y", right.name_en.split(" ")[0]) : getThresholdLines(right, "y1", "(R)");
+    const combinedLines = [...lTh.lines, ...rTh.lines];
+    const combinedPills = [...lTh.pills, ...rTh.pills];
+    pillsEl.innerHTML = combinedPills.length
+      ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
+      : `<span class="th-pill neutral">${{sharedScale ? "Shared Y-Axis comparison" : "Dual-Axis comparison"}} — switch to Single / Compare 2 for custom pairs</span>`;
+
+    const datasets = sharedScale
+      ? [
+          {{ label: `${{left.name_en}} (${{left.unit}})`, data: dL, yAxisID: "y", borderColor: "#38bdf8", pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{right.name_en}} (${{right.unit}})`, data: dR, yAxisID: "y", borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2, spanGaps: true }},
+        ]
+      : [
+          {{ label: `${{left.name_en}} (L)`, data: dL, yAxisID: "y", borderColor: "#38bdf8", pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{right.name_en}} (R)`, data: dR, yAxisID: "y1", borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2, spanGaps: true }},
+        ];
+
+    const scalesCfg = {{
+      x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.08)" }} }},
+    }};
+    if (sharedScale) {{
+      scalesCfg.y = {{ type: (useLogScale && canUseLog(dL.concat(dR))) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#e2e8f0" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
+    }} else {{
+      scalesCfg.y = {{ type: (useLogScale && canUseLog(dL)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#38bdf8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
+      scalesCfg.y1 = {{ type: (useLogScale && canUseLog(dR)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: "#f59e0b" }}, grid: {{ drawOnChartArea: false }} }};
+    }}
 
     chartInstance = new Chart(ctx, {{
       type: "line",
-      data: {{
-        labels: xKeys,
-        datasets: [
-          {{
-            label: `${{left.name_en}} (L)`,
-            data: dL,
-            yAxisID: "y",
-            borderColor: "#38bdf8",
-            pointRadius: 0,
-            borderWidth: 2,
-            spanGaps: true,
-          }},
-          {{
-            label: `${{right.name_en}} (R)`,
-            data: dR,
-            yAxisID: "y1",
-            borderColor: "#f59e0b",
-            pointRadius: 0,
-            borderWidth: 2,
-            spanGaps: true,
-          }},
-        ],
-      }},
+      data: {{ labels: xKeys, datasets }},
       plugins: [thresholdLinesPlugin, marketEventsPlugin, deltaPinsPlugin],
       options: {{
         responsive: true, maintainAspectRatio: false,
@@ -1270,11 +1323,7 @@ function renderChart() {{
           thresholdLines: {{ lines: combinedLines }},
           marketEvents: {{ show: showEvents, events: visEvents }},
         }},
-        scales: {{
-          x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.08)" }} }},
-          y: {{ type: (useLogScale && canUseLog(dL)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#38bdf8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
-          y1: {{ type: (useLogScale && canUseLog(dR)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: "#f59e0b" }}, grid: {{ drawOnChartArea: false }} }},
-        }},
+        scales: scalesCfg,
       }},
     }});
   }}
@@ -1380,11 +1429,15 @@ document.getElementById("matrixPillar").addEventListener("change", renderMatrix)
 document.getElementById("matrixSignal").addEventListener("change", renderMatrix);
 document.getElementById("glossarySearch").addEventListener("input", renderGlossary);
 document.getElementById("glossaryPillar").addEventListener("change", renderGlossary);
-document.getElementById("chartMode").addEventListener("change", renderChart);
-document.getElementById("overlaySelect").addEventListener("change", renderChart);
-document.getElementById("singleSelect").addEventListener("change", renderChart);
-document.getElementById("compareSelect2").addEventListener("change", renderChart);
-document.getElementById("compareSelect3").addEventListener("change", renderChart);
+const resetAxisAndRender = () => {{ axisOverride = "auto"; renderChart(); }};
+document.getElementById("chartMode").addEventListener("change", resetAxisAndRender);
+document.getElementById("overlaySelect").addEventListener("change", resetAxisAndRender);
+document.getElementById("singleSelect").addEventListener("change", resetAxisAndRender);
+document.getElementById("compareSelect2").addEventListener("change", resetAxisAndRender);
+document.getElementById("btnAxisMode").addEventListener("click", () => {{
+  axisOverride = lastSharedScale ? "dual" : "shared";
+  renderChart();
+}});
 document.getElementById("btnDelta").addEventListener("click", () => {{
   deltaMode = !deltaMode;
   deltaA = null;
