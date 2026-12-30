@@ -465,8 +465,16 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
             {"asset_en": "Treasuries & Bonds", "asset_kr": "국채 및 채권", "note_en": bond_note_en, "note_kr": bond_note_kr},
             {"asset_en": "Gold & Real Assets", "asset_kr": "금 및 실물자산", "note_en": gold_note_en, "note_kr": gold_note_kr},
         ],
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated_at": _now_central_str(),
     }
+
+
+def _now_central_str() -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:
+        return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def build_two_month_calendar(official_releases: list[dict]) -> list[dict]:

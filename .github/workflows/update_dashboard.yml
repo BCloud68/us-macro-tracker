@@ -7,9 +7,10 @@ on:
       - "docs/**"
       - ".github/workflows/update_dashboard.yml"
   schedule:
-    # Weekdays at 13:00 UTC (7:00 AM CST) & 23:00 UTC (5:00 PM CST)
-    - cron: "0 13 * * 1-5"
-    - cron: "0 23 * * 1-5"
+    # Weekdays at 13:15 UTC (7:15 AM CST) & 23:15 UTC (5:15 PM CST)
+    # Offset 15 min past :00 to avoid GitHub's top-of-the-hour cron queue congestion
+    - cron: "15 13 * * 1-5"
+    - cron: "15 23 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +25,9 @@ concurrency:
 jobs:
   update-and-deploy:
     runs-on: ubuntu-latest
+    env:
+      # Required so actions/checkout initializes a SHA-256 repo matching GitHub
+      GIT_DEFAULT_HASH: sha256
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
