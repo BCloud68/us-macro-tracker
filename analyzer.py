@@ -152,9 +152,16 @@ def _compute_metrics_for_series(s: pd.Series, cfg: dict) -> dict:
         for idx, val in hist.items()
     ]
 
+    freq_l = (cfg.get("freq") or "").lower()
+    if "quarter" in freq_l:
+        q = (last_dt.month - 1) // 3 + 1
+        date_label = f"{last_dt.year} Q{q}"
+    else:
+        date_label = last_dt.strftime("%Y-%m-%d")
+
     return {
         "latest": round(latest, 5),
-        "date": last_dt.strftime("%Y-%m-%d"),
+        "date": date_label,
         "chg_1m": round(chg_1m, 4) if chg_1m is not None else None,
         "chg_3m": round(chg_3m, 4) if chg_3m is not None else None,
         "chg_1y": round(chg_1y, 4) if chg_1y is not None else None,
