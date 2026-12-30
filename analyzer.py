@@ -222,7 +222,43 @@ def analyze_all(
             # Wilshire index points are ~1x US market cap in $B (approx), FRED GDP is in $B
             series_by_id["BUFFETT_PROXY"] = (df_b["w"] / df_b["g"]) * 100.0
 
-    # 2d. S&P 500 P/E (current snapshot) & Implied ERP
+    # 2d. FINRA Margin Debt YoY (%), Margin Debt / GDP (%), and Brokerage Cash / Margin Ratio (%)
+    f_debit = raw_series.get("AUX_FINRA_DEBIT")
+    f_cash = raw_series.get("AUX_FINRA_FREE_CASH")
+    f_mcred = raw_series.get("AUX_FINRA_FREE_MARGIN")
+    if f_debit is not None and not f_debit.empty:
+        f_debit_s = f_debit.dropna().sort_index().astype(float)
+        yoy_margin = (f_debit_s.pct_change(periods=12) * 100.0).dropna()
+        if not yoy_margin.empty:
+            series_by_id["FINRA_MARGIN_YOY"] = yoy_margin
+
+        if gdp_s is not None and not gdp_s.empty:
+            g_m = gdp_s.resample("ME").ffill()
+            df_mg = pd.concat([(f_debit_s / 1000.0).rename("m"), g_m.rename("g")], axis=1).ffill().dropna()
+            df_mg = df_mg.loc[df_mg.index.isin(f_debit_s.index)]
+            if not df_mg.empty:
+                series_by_id["MARGIN_TO_GDP"] = (df_mg["m"] / df_mg["g"]) * 100.0
+
+        if f_cash is not None and f_mcred is not None and not f_cash.empty and not f_mcred.empty:
+            df_cm = pd.concat(
+                [f_debit_s.rename("d"), f_cash.astype(float).rename("c"), f_mcred.astype(float).rename("mc")],
+                axis=1,
+            ).dropna()
+            df_cm = df_cm[df_cm["d"] > 0]
+            if not df_cm.empty:
+                series_by_id["FINRA_CASH_MARGIN_RATIO"] = ((df_cm["c"] + df_cm["mc"]) / df_cm["d"]) * 100.0
+
+    # 2e. Total Money Market Funds / US Equity Market Cap (%)
+    mmf_tot = raw_series.get("AUX_MMF_TOTAL")
+    if mmf_tot is not None and w_s is not None and not mmf_tot.empty and not w_s.empty:
+        mmf_q = (mmf_tot.dropna().sort_index().astype(float) / 1000.0).resample("QE").last().dropna()
+        w_q2 = w_s.resample("QE").last().dropna()
+        df_mmf = pd.concat([mmf_q.rename("mmf"), w_q2.rename("w")], axis=1).ffill().dropna()
+        df_mmf = df_mmf[df_mmf["w"] > 0]
+        if not df_mmf.empty:
+            series_by_id["MMF_TO_MKTCAP"] = (df_mmf["mmf"] / df_mmf["w"]) * 100.0
+
+    # 2f. S&P 500 P/E (current snapshot) & Implied ERP
     pe_val, pe_note = pe_info
     dgs10_s = series_by_id.get("DGS10", pd.Series(dtype=float))
     dgs10_latest = float(dgs10_s.iloc[-1]) if not dgs10_s.empty else None
@@ -334,6 +370,11 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
     pe = results.get("SP500_FWD_PE", {})
     buffett = results.get("BUFFETT_PROXY", {})
     gold = results.get("GOLD", {})
+    margin_yoy = results.get("FINRA_MARGIN_YOY", {})
+    margin_gdp = results.get("MARGIN_TO_GDP", {})
+    cash_margin = results.get("FINRA_CASH_MARGIN_RATIO", {})
+    mmf_ratio = results.get("MMF_TO_MKTCAP", {})
+    retail_mmf = results.get("RETAIL_MMF_T", {})
 
     # Regime classification
     gdp_v = gdp.get("latest")
@@ -373,6 +414,7 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
         f"Rates & Curve: 10Y Treasury yields {_fmt(dgs10)}, 10Y–2Y spread is {_fmt(spread)}, and 10Y Real Yield (TIPS) is {_fmt(real10)}.",
         f"Credit & Stress: High-Yield credit spreads are {_fmt(hy)} and VIX is {_fmt(vix)} — {'credit markets are calm.' if (hy_v or 0) < 4.0 else 'elevated credit caution.'}",
         f"Valuation & Gold: S&P 500 P/E sits near {_fmt(pe)} (implied ERP {_fmt(erp)}), Buffett Indicator proxy is {_fmt(buffett)}, and Gold trades near {_fmt(gold)}.",
+        f"Leverage & Cash: FINRA Margin Debt YoY is {_fmt(margin_yoy)} ({_fmt(margin_gdp)} of GDP), Brokerage Cash/Margin ratio is {_fmt(cash_margin)}, Retail MMF cash is {_fmt(retail_mmf)}, and Total MMF / Market Cap is {_fmt(mmf_ratio)}.",
     ]
 
     bullets_kr = [
@@ -381,6 +423,7 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
         f"금리 및 곡선: 미국 국채 10년물 금리는 {_fmt(dgs10)}, 장단기 금리차(10Y-2Y)는 {_fmt(spread)}, 10년 실질금리(TIPS)는 {_fmt(real10)}입니다.",
         f"신용 및 변동성: 하이일드 스프레드는 {_fmt(hy)}, VIX 지수는 {_fmt(vix)}로 {'신용시장은 비교적 안정적입니다.' if (hy_v or 0) < 4.0 else '신용 위험에 대한 경계가 필요합니다.'}",
         f"밸류에이션 및 금: S&P 500 PER은 {_fmt(pe)} (주식위험프리미엄 ERP {_fmt(erp)}), 버핏 지수는 {_fmt(buffett)}, 금 가격은 {_fmt(gold)} 부근입니다.",
+        f"신용거래 및 대기현금: FINRA 신용융자 전년비는 {_fmt(margin_yoy)} (GDP 대비 {_fmt(margin_gdp)}), 증권계좌 예탁금/신용 비율은 {_fmt(cash_margin)}, 개인 MMF는 {_fmt(retail_mmf)}, 전체 MMF/시총 비율은 {_fmt(mmf_ratio)}입니다.",
     ]
 
     # Simple tactical takeaways for Stocks / Bonds / Gold

@@ -26,6 +26,7 @@ from indicators import (
     PILLARS,
 )
 from data_fetcher import (
+    fetch_finra_margin_data,
     fetch_fred_series,
     fetch_rss_news,
     fetch_sp500_pe_best_effort,
@@ -80,6 +81,7 @@ def main():
             ): aux["id"]
             for aux in AUX_SERIES
         }
+        finra_future = pool.submit(fetch_finra_margin_data, use_cache)
         pe_future = pool.submit(fetch_sp500_pe_best_effort, use_cache)
         news_future = pool.submit(fetch_rss_news, NEWS_FEEDS, 5, use_cache)
 
@@ -92,6 +94,11 @@ def main():
             aid, s = fut.result()
             if s is not None and not s.empty:
                 raw_series[aid] = s
+
+        finra_map = finra_future.result() or {}
+        for fk, fs in finra_map.items():
+            if fs is not None and not fs.empty:
+                raw_series[fk] = fs
 
         pe_info = pe_future.result()
         news = news_future.result()
@@ -106,6 +113,12 @@ def main():
         else:
             fail_list.append(iid)
             print(f"  [--] {iid:<22} (unavailable)")
+
+    if "AUX_FINRA_DEBIT" in raw_series:
+        fd = raw_series["AUX_FINRA_DEBIT"]
+        print(f"  [OK] {'FINRA_MARGIN_STATS':<22} ({len(fd):>5} mos, latest {str(fd.index[-1])[:10]})")
+    else:
+        print(f"  [--] {'FINRA_MARGIN_STATS':<22} (unavailable)")
 
     print(f"\n  S&P 500 P/E: {pe_info[0]} ({pe_info[1]})")
     print(f"  News headlines fetched: {len(news)}")

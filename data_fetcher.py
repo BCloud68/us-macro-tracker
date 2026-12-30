@@ -284,3 +284,86 @@ def fetch_rss_news(feeds: list[dict], max_per_feed: int = 5, use_cache: bool = T
             pass
 
     return items
+
+
+def fetch_finra_margin_data(use_cache: bool = True) -> dict[str, pd.Series]:
+    """
+    Fetch official monthly FINRA Margin Statistics Excel workbook:
+      - Debit Balances in Customers' Securities Margin Accounts ($M)
+      - Free Credit Balances in Customers' Cash Accounts ($M)
+      - Free Credit Balances in Customers' Securities Margin Accounts ($M)
+    """
+    _ensure_cache_dir()
+    cache_path = os.path.join(CACHE_DIR, "finra_margin_statistics.xlsx")
+    url = "https://www.finra.org/sites/default/files/2021-03/margin-statistics.xlsx"
+
+    if not (use_cache and _is_cache_fresh(cache_path, max_age_hours=24.0)):
+        tmp_path = cache_path + ".tmp"
+        try:
+            proc = subprocess.run(
+                ["curl", "-sSL", "--max-time", "20", "-A", DEFAULT_HEADERS["User-Agent"], "-o", tmp_path, url],
+                capture_output=True,
+                timeout=25,
+            )
+            if proc.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 5000:
+                os.replace(tmp_path, cache_path)
+            elif os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+    if not os.path.exists(cache_path) or os.path.getsize(cache_path) < 5000:
+        return {}
+
+    try:
+        df = pd.read_excel(cache_path, engine="openpyxl")
+        if df.empty or len(df.columns) < 4:
+            return {}
+
+        cols = list(df.columns)
+        date_col = cols[0]
+        debit_col = None
+        cash_col = None
+        mcred_col = None
+        for c in cols[1:]:
+            cl = str(c).lower()
+            if "debit" in cl and debit_col is None:
+                debit_col = c
+            elif "cash" in cl and "credit" in cl and cash_col is None:
+                cash_col = c
+            elif "margin" in cl and "credit" in cl and mcred_col is None:
+                mcred_col = c
+
+        debit_col = debit_col or cols[1]
+        cash_col = cash_col or cols[2]
+        mcred_col = mcred_col or cols[3]
+
+        raw_dates = df[date_col].astype(str).str.strip()
+        parsed_dt = pd.to_datetime(raw_dates, format="%Y-%m", errors="coerce")
+        mask_nat = parsed_dt.isna()
+        if mask_nat.any():
+            parsed_dt.loc[mask_nat] = pd.to_datetime(df.loc[mask_nat, date_col], errors="coerce")
+        parsed_dt = parsed_dt + pd.offsets.MonthEnd(0)
+
+        out = {}
+        for key, col in (
+            ("AUX_FINRA_DEBIT", debit_col),
+            ("AUX_FINRA_FREE_CASH", cash_col),
+            ("AUX_FINRA_FREE_MARGIN", mcred_col),
+        ):
+            vals = pd.to_numeric(
+                df[col].astype(str).str.replace(",", "", regex=False).str.strip(),
+                errors="coerce",
+            )
+            sub = pd.DataFrame({"d": parsed_dt, "v": vals}).dropna().sort_values("d")
+            if not sub.empty:
+                s = pd.Series(sub["v"].values, index=sub["d"].values, name=key)
+                s = s[~s.index.duplicated(keep="last")]
+                out[key] = s
+        return out
+    except Exception:
+        return {}
