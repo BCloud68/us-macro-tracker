@@ -143,10 +143,24 @@ def _compute_metrics_for_series(s: pd.Series, cfg: dict) -> dict:
         eps = 0.05 if unit in ("%", "%p") else (0.5 if unit in ("pts", "mos") else 5.0)
         trend_dir = "up" if ref > eps else ("down" if ref < -eps else "flat")
 
-    # Downsample history for dashboard JSON so HTML stays fast and compact
+    # Hybrid multi-resolution history for crisp short/medium charts + fast file size:
+    #   - Last 5 years: full daily resolution (crisp 3M, 6M, 1Y, 3Y, 5Y)
+    #   - 5Y to 10Y:    weekly resolution (crisp 10Y)
+    #   - Older than 10Y: monthly resolution up to 40Y (or back to 1913 for SP500)
     hist = s.copy()
-    if len(hist) > 650:
-        hist = hist.resample("ME").last().dropna()
+    if cfg.get("id") != "SP500":
+        cutoff_max = last_dt - pd.DateOffset(years=40)
+        hist = hist.loc[hist.index >= cutoff_max]
+
+    if len(hist) > 800:
+        cut_5y = last_dt - pd.DateOffset(years=5)
+        cut_10y = last_dt - pd.DateOffset(years=10)
+        recent_daily = hist.loc[hist.index >= cut_5y]
+        mid_weekly = hist.loc[(hist.index >= cut_10y) & (hist.index < cut_5y)].resample("W-FRI").last().dropna()
+        old_monthly = hist.loc[hist.index < cut_10y].resample("ME").last().dropna()
+        hist = pd.concat([old_monthly, mid_weekly, recent_daily]).sort_index()
+        hist = hist[~hist.index.duplicated(keep="last")]
+
     history_pts = [
         {"d": pd.Timestamp(idx).strftime("%Y-%m-%d"), "v": round(float(val), 4)}
         for idx, val in hist.items()
@@ -178,7 +192,8 @@ def analyze_all(
     indicators: list[dict],
     pillars: list[dict],
     raw_series: dict[str, pd.Series],
-    pe_info: tuple[float | None, str],
+    pe_info: dict | tuple[float | None, str],
+    intraday_map: dict[str, list[dict]] | None = None,
 ) -> tuple[dict, dict, dict, dict]:
     """
     Returns:
@@ -333,6 +348,7 @@ def analyze_all(
         else:
             metrics = _compute_metrics_for_series(series_by_id.get(iid, pd.Series(dtype=float)), cfg)
 
+        metrics["intraday_pts"] = (intraday_map or {}).get(iid, [])
         results_by_id[iid] = {**cfg, **metrics}
 
     # 4. Score each pillar

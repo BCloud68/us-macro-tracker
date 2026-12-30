@@ -173,14 +173,76 @@ def fetch_yahoo_series(symbol: str, range_str: str = "20y", use_cache: bool = Tr
         return None
 
 
+def fetch_yahoo_intraday(symbol: str, use_cache: bool = True) -> list[dict]:
+    """Fetch 5-minute intraday points for the latest trading day (for 1D chart view)."""
+    global _LAST_YAHOO_TS
+    _ensure_cache_dir()
+    safe_sym = re.sub(r"[^A-Za-z0-9_.-]", "_", symbol)
+    cache_path = os.path.join(CACHE_DIR, f"yahoo_1d_{safe_sym}.json")
+    raw_json = None
+
+    if use_cache and _is_cache_fresh(cache_path, max_age_hours=0.5):
+        with open(cache_path, "r", encoding="utf-8") as f:
+            raw_json = f.read()
+    else:
+        encoded = urllib.parse.quote(symbol)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range=1d&interval=5m"
+        with _YAHOO_LOCK:
+            wait = 0.40 - (time.time() - _LAST_YAHOO_TS)
+            if wait > 0:
+                time.sleep(wait)
+            raw_json = _urllib_get(url, timeout=10)
+            _LAST_YAHOO_TS = time.time()
+        if raw_json and raw_json.lstrip().startswith("{"):
+            try:
+                if json.loads(raw_json).get("chart", {}).get("result"):
+                    with open(cache_path, "w", encoding="utf-8") as f:
+                        f.write(raw_json)
+            except Exception:
+                pass
+        elif os.path.exists(cache_path) and os.path.getsize(cache_path) >= 40:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                raw_json = f.read()
+
+    if not raw_json:
+        return []
+    try:
+        res = json.loads(raw_json).get("chart", {}).get("result", [])
+        if not res:
+            return []
+        ts = res[0].get("timestamp", [])
+        closes = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo("America/New_York")
+        except Exception:
+            tz = timezone.utc
+        pts = []
+        for t, v in zip(ts, closes):
+            if v is None:
+                continue
+            dt_str = datetime.fromtimestamp(t, tz=tz).strftime("%Y-%m-%d %H:%M")
+            pts.append({"d": dt_str, "v": round(float(v), 4)})
+        return pts
+    except Exception:
+        return []
+
+
 def fetch_sp500_long_history(use_cache: bool = True) -> pd.Series | None:
     """
     Fetch continuous S&P 500 history back to 1913 by stitching:
-      1) Robert Shiller's public S&P Composite CSV (1913–1927 monthly)
-      2) Yahoo Finance ^GSPC max daily history (Dec 1927–present)
+      1) Robert Shiller's public S&P Composite CSV (1913–present monthly)
+      2) Yahoo Finance ^GSPC max history + 20y daily history (crisp daily for recent 20Y)
     """
     _ensure_cache_dir()
-    yahoo_s = fetch_yahoo_series("^GSPC", range_str="max", use_cache=use_cache)
+    yahoo_max = fetch_yahoo_series("^GSPC", range_str="max", use_cache=use_cache, cache_suffix="_max")
+    yahoo_20y = fetch_yahoo_series("^GSPC", range_str="20y", use_cache=use_cache, cache_suffix="_20y")
+    if yahoo_20y is not None and not yahoo_20y.empty and yahoo_max is not None and not yahoo_max.empty:
+        pre_y = yahoo_max[yahoo_max.index < yahoo_20y.index.min()]
+        yahoo_s = pd.concat([pre_y, yahoo_20y]).sort_index()
+        yahoo_s = yahoo_s[~yahoo_s.index.duplicated(keep="last")]
+    else:
+        yahoo_s = yahoo_20y if (yahoo_20y is not None and not yahoo_20y.empty) else yahoo_max
     shiller_cache = os.path.join(CACHE_DIR, "shiller_sp500.csv")
     shiller_text = None
 

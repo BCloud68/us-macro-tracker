@@ -191,6 +191,13 @@ def build_dashboard(
   .event-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }}
   .event-chip {{ font-size: 0.74rem; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: #e2e8f0; display: inline-flex; align-items: center; gap: 5px; }}
   .event-dot {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
+  .delta-bar {{ display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin: 10px 0 4px; padding: 10px 12px; border-radius: 10px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.35); font-size: 0.82rem; }}
+  .delta-bar.open {{ display: flex; }}
+  .delta-rows {{ display: flex; flex-direction: column; gap: 4px; flex: 1; }}
+  .delta-row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+  .delta-tag {{ font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 0.74rem; }}
+  .delta-tag.a {{ background: rgba(56,189,248,0.22); color: #38bdf8; }}
+  .delta-tag.b {{ background: rgba(245,158,11,0.22); color: #f59e0b; }}
   .glossary-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 12px; }}
   .gl-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }}
   .gl-card h4 {{ margin: 0 0 2px; font-size: 0.96rem; }}
@@ -358,15 +365,19 @@ def build_dashboard(
         <select id="overlaySelect"></select>
         <select id="singleSelect" style="display:none;"></select>
         <div style="display:flex;gap:4px;flex-wrap:wrap;margin-left:auto;align-items:center;">
+          <button class="pill-btn" id="btnDelta" title="Click any 2 points on the chart to measure change (Delta)">📏 Delta</button>
           <button class="pill-btn active" id="btnEvents" title="Toggle major historical US market events">📌 Events: ON</button>
           <button class="pill-btn" id="btnLog" title="Toggle logarithmic Y-axis (best for long-term MAX charts)">Log Scale</button>
           <button class="pill-btn" id="btnNormalize" style="display:none;" title="Normalize all compared series to 100 at start">Index=100</button>
           <span style="width:6px;"></span>
-          <button class="pill-btn" data-range="1">1Y</button>
-          <button class="pill-btn" data-range="3">3Y</button>
-          <button class="pill-btn active" data-range="5">5Y</button>
-          <button class="pill-btn" data-range="10">10Y</button>
-          <button class="pill-btn" data-range="99">MAX</button>
+          <button class="pill-btn" data-range="1d">1D</button>
+          <button class="pill-btn" data-range="3m">3M</button>
+          <button class="pill-btn" data-range="6m">6M</button>
+          <button class="pill-btn" data-range="1y">1Y</button>
+          <button class="pill-btn" data-range="3y">3Y</button>
+          <button class="pill-btn active" data-range="5y">5Y</button>
+          <button class="pill-btn" data-range="10y">10Y</button>
+          <button class="pill-btn" data-range="max">MAX</button>
         </div>
       </div>
       <div id="compareRow" class="compare-row">
@@ -376,6 +387,7 @@ def build_dashboard(
       </div>
       <div id="chartNote" style="font-size:0.84rem;color:#cbd5e1;margin-top:4px;"></div>
       <div id="thresholdPills" class="th-pills"></div>
+      <div id="deltaBar" class="delta-bar"></div>
       <div class="chart-box">
         <canvas id="mainChart"></canvas>
       </div>
@@ -428,11 +440,65 @@ const DATA = {data_json};
 let LANG = "both";
 let sortKey = "pillar";
 let sortAsc = true;
-let activeRangeYears = 5;
+let activeRange = "5y";
 let showEvents = true;
 let useLogScale = false;
 let useNormalized = false;
+let deltaMode = false;
+let deltaA = null;
+let deltaB = null;
 let chartInstance = null;
+
+// Inline Chart.js plugin to draw Point A & Point B delta pins + shaded span
+const deltaPinsPlugin = {{
+  id: "deltaPins",
+  afterDatasetsDraw(chart) {{
+    if (!deltaMode || (deltaA === null && deltaB === null)) return;
+    const {{ ctx, chartArea, scales }} = chart;
+    const xScale = scales.x;
+    if (!chartArea || !xScale) return;
+    const labels = chart.data.labels || [];
+    if (!labels.length) return;
+
+    const clampIdx = (i) => Math.max(0, Math.min(labels.length - 1, i));
+    ctx.save();
+    if (deltaA !== null && deltaB !== null) {{
+      const x1 = xScale.getPixelForValue(clampIdx(Math.min(deltaA, deltaB)));
+      const x2 = xScale.getPixelForValue(clampIdx(Math.max(deltaA, deltaB)));
+      ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+      ctx.fillRect(x1, chartArea.top, Math.max(1, x2 - x1), chartArea.bottom - chartArea.top);
+    }}
+    const drawPin = (idx, tag, color) => {{
+      if (idx === null || idx < 0 || idx >= labels.length) return;
+      const xPos = xScale.getPixelForValue(idx);
+      if (xPos < chartArea.left || xPos > chartArea.right) return;
+      ctx.beginPath();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = color;
+      ctx.moveTo(xPos, chartArea.top);
+      ctx.lineTo(xPos, chartArea.bottom);
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.roundRect(xPos - 10, chartArea.bottom - 20, 20, 17, 4);
+      ctx.fill();
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "700 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, xPos, chartArea.bottom - 11);
+    }};
+    if (deltaA !== null && deltaB !== null) {{
+      const lo = Math.min(deltaA, deltaB), hi = Math.max(deltaA, deltaB);
+      drawPin(lo, "A", "#38bdf8");
+      drawPin(hi, "B", "#f59e0b");
+    }} else if (deltaA !== null) {{
+      drawPin(deltaA, "A", "#38bdf8");
+    }}
+    ctx.restore();
+  }}
+}};
 
 // Inline Chart.js plugin to draw major historical US market events (auto-filtered to visible duration)
 const marketEventsPlugin = {{
@@ -811,17 +877,27 @@ function openModal(id) {{
 function closeModal() {{ document.getElementById("glModalBg").classList.remove("open"); }}
 document.getElementById("glModalBg").addEventListener("click", e => {{ if (e.target.id === "glModalBg") closeModal(); }});
 
-function filterByYears(pts, years) {{
-  if (!pts || !pts.length) return [];
-  if (years >= 99) return pts;
+function getSeriesPoints(ind, rangeKey) {{
+  if (rangeKey === "1d") {{
+    if (ind.intraday_pts && ind.intraday_pts.length > 2) return {{ pts: ind.intraday_pts, isIntraday: true }};
+    const tail = (ind.history_pts || []).slice(-5);
+    return {{ pts: tail, isIntraday: false }};
+  }}
+  const pts = ind.history_pts || [];
+  if (!pts.length || rangeKey === "max") return {{ pts, isIntraday: false }};
   const last = new Date(pts[pts.length - 1].d);
   const cutoff = new Date(last);
-  cutoff.setFullYear(cutoff.getFullYear() - years);
-  return pts.filter(p => new Date(p.d) >= cutoff);
+  if (rangeKey === "3m") cutoff.setMonth(cutoff.getMonth() - 3);
+  else if (rangeKey === "6m") cutoff.setMonth(cutoff.getMonth() - 6);
+  else if (rangeKey === "1y") cutoff.setFullYear(cutoff.getFullYear() - 1);
+  else if (rangeKey === "3y") cutoff.setFullYear(cutoff.getFullYear() - 3);
+  else if (rangeKey === "5y") cutoff.setFullYear(cutoff.getFullYear() - 5);
+  else if (rangeKey === "10y") cutoff.setFullYear(cutoff.getFullYear() - 10);
+  return {{ pts: pts.filter(p => new Date(p.d) >= cutoff), isIntraday: false }};
 }}
 
 function getVisibleEvents(labels) {{
-  if (!showEvents || !labels || !labels.length) return [];
+  if (!showEvents || activeRange === "1d" || !labels || !labels.length) return [];
   const startYM = String(labels[0]).slice(0, 7);
   const endYM = String(labels[labels.length - 1]).slice(0, 7);
   return (DATA.market_events || []).filter(ev => ev.date >= startYM && ev.date <= endYM);
@@ -846,7 +922,113 @@ function canUseLog(vals) {{
   return valid.length > 0 && Math.min(...valid) > 0;
 }}
 
+function clearDelta() {{
+  deltaA = null;
+  deltaB = null;
+  renderDeltaBar();
+  if (chartInstance) chartInstance.update("none");
+}}
+
+function nearestValidVal(arr, idx) {{
+  if (arr[idx] !== null && arr[idx] !== undefined && !Number.isNaN(arr[idx])) return arr[idx];
+  for (let d = 1; d <= 5; d++) {{
+    if (idx - d >= 0 && arr[idx - d] !== null && arr[idx - d] !== undefined) return arr[idx - d];
+    if (idx + d < arr.length && arr[idx + d] !== null && arr[idx + d] !== undefined) return arr[idx + d];
+  }}
+  return null;
+}}
+
+function renderDeltaBar() {{
+  const bar = document.getElementById("deltaBar");
+  if (!deltaMode) {{
+    bar.classList.remove("open");
+    bar.innerHTML = "";
+    return;
+  }}
+  bar.classList.add("open");
+  if (!chartInstance) return;
+  const labels = chartInstance.data.labels || [];
+  if (deltaA === null) {{
+    bar.innerHTML = `<div>📏 <strong>2-Point Delta Mode:</strong> Click or tap <strong>Point A</strong> anywhere on the chart, then <strong>Point B</strong> to measure exact change (Δ, %, CAGR).</div>`;
+    return;
+  }}
+  if (deltaB === null) {{
+    const dA = labels[deltaA] || "";
+    bar.innerHTML = `<div><span class="delta-tag a">A</span> <strong>${{dA}}</strong> selected — now click or tap <strong>Point B</strong> on the chart.</div><button class="pill-btn" onclick="clearDelta()">✕ Clear</button>`;
+    return;
+  }}
+  const lo = Math.min(deltaA, deltaB), hi = Math.max(deltaA, deltaB);
+  const lblA = String(labels[lo] || ""), lblB = String(labels[hi] || "");
+  const dtA = new Date(lblA.length === 7 ? lblA + "-01" : lblA.replace(" ", "T"));
+  const dtB = new Date(lblB.length === 7 ? lblB + "-01" : lblB.replace(" ", "T"));
+  const diffMs = Math.max(0, dtB - dtA);
+  const diffDays = diffMs / 86400000;
+  let spanTxt = "";
+  if (activeRange === "1d" && diffDays < 2) {{
+    const mins = Math.round(diffMs / 60000);
+    spanTxt = mins >= 60 ? `${{Math.floor(mins/60)}}h ${{mins%60}}m` : `${{mins}}m`;
+  }} else if (diffDays >= 365) {{
+    spanTxt = `${{Math.round(diffDays)}} days (${{(diffDays/365.25).toFixed(2)}} yrs)`;
+  }} else {{
+    spanTxt = `${{Math.round(diffDays)}} days`;
+  }}
+
+  const rowsHtml = chartInstance.data.datasets.map(ds => {{
+    const vA = nearestValidVal(ds.data, lo);
+    const vB = nearestValidVal(ds.data, hi);
+    if (vA === null || vB === null) return "";
+    const absD = vB - vA;
+    const pctD = vA !== 0 ? ((vB - vA) / Math.abs(vA)) * 100.0 : null;
+    const cls = absD > 0 ? "trend-up" : (absD < 0 ? "trend-down" : "trend-flat");
+    const sign = absD > 0 ? "+" : "";
+    let cagrHtml = "";
+    if (diffDays >= 30 && vA > 0 && vB > 0) {{
+      const cagr = (Math.pow(vB / vA, 365.25 / diffDays) - 1) * 100.0;
+      cagrHtml = ` <span style="color:var(--muted);">(Ann. ${{cagr >= 0 ? "+" : ""}}${{cagr.toFixed(1)}}%/yr)</span>`;
+    }}
+    const pctHtml = pctD !== null ? ` (${{pctD >= 0 ? "+" : ""}}${{pctD.toFixed(2)}}%)` : "";
+    return `<div class="delta-row">
+      <span style="color:${{ds.borderColor}};font-weight:700;">${{ds.label}}</span>
+      <span>${{Number(vA).toLocaleString("en-US", {{maximumFractionDigits:2}})}} → ${{Number(vB).toLocaleString("en-US", {{maximumFractionDigits:2}})}}</span>
+      <span class="${{cls}}">Δ ${{sign}}${{absD.toLocaleString("en-US", {{maximumFractionDigits:2}})}}${{pctHtml}}</span>${{cagrHtml}}
+    </div>`;
+  }}).join("");
+
+  bar.innerHTML = `<div class="delta-rows">
+    <div class="delta-row">
+      <span class="delta-tag a">A</span> <strong>${{lblA}}</strong> → <span class="delta-tag b">B</span> <strong>${{lblB}}</strong>
+      <span style="color:var(--muted);">• Span: ${{spanTxt}}</span>
+    </div>
+    ${{rowsHtml}}
+  </div><button class="pill-btn" onclick="clearDelta()">✕ Clear</button>`;
+}}
+
+function handleChartClick(evt, elements, chart) {{
+  if (!deltaMode || !chart) return;
+  const xScale = chart.scales.x;
+  const labels = chart.data.labels || [];
+  if (!xScale || !labels.length) return;
+  let idx = null;
+  if (elements && elements.length) {{
+    idx = elements[0].index;
+  }} else if (evt && evt.x !== undefined) {{
+    idx = Math.round(xScale.getValueForPixel(evt.x));
+  }}
+  if (idx === null || Number.isNaN(idx)) return;
+  idx = Math.max(0, Math.min(labels.length - 1, idx));
+  if (deltaA === null || (deltaA !== null && deltaB !== null)) {{
+    deltaA = idx;
+    deltaB = null;
+  }} else {{
+    deltaB = idx;
+  }}
+  renderDeltaBar();
+  chart.update("none");
+}}
+
 function renderChart() {{
+  deltaA = null;
+  deltaB = null;
   const mode = document.getElementById("chartMode").value;
   document.getElementById("overlaySelect").style.display = mode === "overlay" ? "inline-block" : "none";
   document.getElementById("singleSelect").style.display = mode === "single" ? "inline-block" : "none";
@@ -857,6 +1039,8 @@ function renderChart() {{
   if (chartInstance) chartInstance.destroy();
 
   const pillsEl = document.getElementById("thresholdPills");
+  const useMonthlyKey = (activeRange === "max");
+  const keyOf = (d) => (activeRange === "1d" ? d : (useMonthlyKey ? d.slice(0, 7) : d));
 
   if (mode === "single") {{
     const id1 = document.getElementById("singleSelect").value;
@@ -870,14 +1054,17 @@ function renderChart() {{
     if (inds.length === 1) {{
       btnNorm.style.display = "none";
       const ind = inds[0];
-      const pts = filterByYears(ind.history_pts, activeRangeYears);
+      const {{ pts, isIntraday }} = getSeriesPoints(ind, activeRange);
       const labels = pts.map(p => p.d);
       const vals = pts.map(p => p.v);
       const visEvents = getVisibleEvents(labels);
       renderEventStrip(visEvents);
 
+      const intradayNote = activeRange === "1d"
+        ? (isIntraday ? " <em>(5-min intraday ET)</em>" : " <em>(No intraday feed for macro series — showing latest 5 observations)</em>")
+        : "";
       document.getElementById("chartNote").innerHTML =
-        `<strong>${{ind.full_name_en || ind.name_en}}</strong> — ` + bi(ind.glossary.impact_en, ind.glossary.impact_kr);
+        `<strong>${{ind.full_name_en || ind.name_en}}</strong>${{intradayNote}} — ` + bi(ind.glossary.impact_en, ind.glossary.impact_kr);
 
       const thInfo = getThresholdLines(ind, "y", "");
       pillsEl.innerHTML = thInfo.pills.length
@@ -900,14 +1087,15 @@ function renderChart() {{
             borderColor: "#38bdf8",
             backgroundColor: "rgba(56, 189, 248, 0.12)",
             fill: true,
-            pointRadius: 0,
+            pointRadius: activeRange === "1d" && !isIntraday ? 3 : 0,
             borderWidth: 2,
-            tension: 0.15,
+            tension: 0.12,
           }}],
         }},
-        plugins: [thresholdLinesPlugin, marketEventsPlugin],
+        plugins: [thresholdLinesPlugin, marketEventsPlugin, deltaPinsPlugin],
         options: {{
           responsive: true, maintainAspectRatio: false,
+          onClick: handleChartClick,
           interaction: {{ mode: "index", intersect: false }},
           plugins: {{
             legend: {{ labels: {{ color: "#e2e8f0" }} }},
@@ -932,24 +1120,24 @@ function renderChart() {{
 
       const colors = ["#38bdf8", "#f59e0b", "#a78bfa"];
       const maps = inds.map(ind => {{
-        const fPts = filterByYears(ind.history_pts, activeRangeYears);
-        return new Map(fPts.map(p => [p.d.slice(0, 7), p.v]));
+        const {{ pts }} = getSeriesPoints(ind, activeRange);
+        return new Map(pts.map(p => [keyOf(p.d), p.v]));
       }});
 
-      let months = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
+      let xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
       if (normActive) {{
-        const firstMonths = maps.map(m => Array.from(m.keys()).sort()[0]).filter(Boolean);
-        const commonStart = firstMonths.sort()[firstMonths.length - 1];
-        if (commonStart) months = months.filter(m => m >= commonStart);
+        const firstKeys = maps.map(m => Array.from(m.keys()).sort()[0]).filter(Boolean);
+        const commonStart = firstKeys.sort()[firstKeys.length - 1];
+        if (commonStart) xKeys = xKeys.filter(m => m >= commonStart);
       }}
 
-      const visEvents = getVisibleEvents(months);
+      const visEvents = getVisibleEvents(xKeys);
       renderEventStrip(visEvents);
 
       document.getElementById("chartNote").innerHTML =
         `<strong>Custom Comparison (${{inds.length}} Indicators):</strong> ` +
         inds.map((x, idx) => `<span style="color:${{colors[idx]}};font-weight:700;">${{x.name_en}}</span>`).join(" vs. ") +
-        (normActive ? ` — <em>Normalized to 100 at ${{months[0] || "start"}} (상대 비교 지수=100)</em>` : ` — <em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
+        (normActive ? ` — <em>Normalized to 100 at ${{xKeys[0] || "start"}} (상대 비교 지수=100)</em>` : ` — <em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
 
       let datasets = [];
       let combinedLines = [];
@@ -958,9 +1146,9 @@ function renderChart() {{
       }};
 
       if (normActive) {{
-        pillsEl.innerHTML = `<span class="th-pill neutral">Index = 100 at ${{months[0] || "start"}} — compares relative % performance across ${{inds.length}} indicators</span>`;
+        pillsEl.innerHTML = `<span class="th-pill neutral">Index = 100 at ${{xKeys[0] || "start"}} — compares relative % performance across ${{inds.length}} indicators</span>`;
         datasets = inds.map((ind, idx) => {{
-          const raw = months.map(m => maps[idx].has(m) ? maps[idx].get(m) : null);
+          const raw = xKeys.map(m => maps[idx].has(m) ? maps[idx].get(m) : null);
           const base = raw.find(v => v !== null && v !== 0);
           const normVals = raw.map(v => (v !== null && base) ? Number(((v / base) * 100).toFixed(2)) : null);
           return {{
@@ -982,7 +1170,6 @@ function renderChart() {{
           grid: {{ color: "rgba(148,163,184,0.1)" }},
         }};
       }} else {{
-        // 2-series Dual-Axis mode
         const lTh = getThresholdLines(inds[0], "y", "(L)");
         const rTh = getThresholdLines(inds[1], "y1", "(R)");
         combinedLines = [...lTh.lines, ...rTh.lines];
@@ -991,8 +1178,8 @@ function renderChart() {{
           ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
           : `<span class="th-pill neutral">Dual-Axis Custom Compare — click Index=100 for relative % growth comparison</span>`;
 
-        const d0 = months.map(m => maps[0].has(m) ? maps[0].get(m) : null);
-        const d1 = months.map(m => maps[1].has(m) ? maps[1].get(m) : null);
+        const d0 = xKeys.map(m => maps[0].has(m) ? maps[0].get(m) : null);
+        const d1 = xKeys.map(m => maps[1].has(m) ? maps[1].get(m) : null);
         datasets = [
           {{ label: `${{inds[0].name_en}} (L)`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
           {{ label: `${{inds[1].name_en}} (R)`, data: d1, yAxisID: "y1", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
@@ -1003,10 +1190,11 @@ function renderChart() {{
 
       chartInstance = new Chart(ctx, {{
         type: "line",
-        data: {{ labels: months, datasets }},
-        plugins: [thresholdLinesPlugin, marketEventsPlugin],
+        data: {{ labels: xKeys, datasets }},
+        plugins: [thresholdLinesPlugin, marketEventsPlugin, deltaPinsPlugin],
         options: {{
           responsive: true, maintainAspectRatio: false,
+          onClick: handleChartClick,
           interaction: {{ mode: "index", intersect: false }},
           plugins: {{
             legend: {{ labels: {{ color: "#e2e8f0" }} }},
@@ -1036,21 +1224,21 @@ function renderChart() {{
       ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
       : `<span class="th-pill neutral">Overlay comparison — switch to Single / Custom Compare for 2~3 indicators</span>`;
 
-    const lPts = filterByYears(left.history_pts, activeRangeYears);
-    const rPts = filterByYears(right.history_pts, activeRangeYears);
-    const lMap = new Map(lPts.map(p => [p.d.slice(0, 7), p.v]));
-    const rMap = new Map(rPts.map(p => [p.d.slice(0, 7), p.v]));
-    const months = Array.from(new Set([...lMap.keys(), ...rMap.keys()])).sort();
-    const visEvents = getVisibleEvents(months);
+    const lPts = getSeriesPoints(left, activeRange).pts;
+    const rPts = getSeriesPoints(right, activeRange).pts;
+    const lMap = new Map(lPts.map(p => [keyOf(p.d), p.v]));
+    const rMap = new Map(rPts.map(p => [keyOf(p.d), p.v]));
+    const xKeys = Array.from(new Set([...lMap.keys(), ...rMap.keys()])).sort();
+    const visEvents = getVisibleEvents(xKeys);
     renderEventStrip(visEvents);
 
-    const dL = months.map(m => lMap.has(m) ? lMap.get(m) : null);
-    const dR = months.map(m => rMap.has(m) ? rMap.get(m) : null);
+    const dL = xKeys.map(m => lMap.has(m) ? lMap.get(m) : null);
+    const dR = xKeys.map(m => rMap.has(m) ? rMap.get(m) : null);
 
     chartInstance = new Chart(ctx, {{
       type: "line",
       data: {{
-        labels: months,
+        labels: xKeys,
         datasets: [
           {{
             label: `${{left.name_en}} (L)`,
@@ -1072,9 +1260,10 @@ function renderChart() {{
           }},
         ],
       }},
-      plugins: [thresholdLinesPlugin, marketEventsPlugin],
+      plugins: [thresholdLinesPlugin, marketEventsPlugin, deltaPinsPlugin],
       options: {{
         responsive: true, maintainAspectRatio: false,
+        onClick: handleChartClick,
         interaction: {{ mode: "index", intersect: false }},
         plugins: {{
           legend: {{ labels: {{ color: "#e2e8f0" }} }},
@@ -1089,6 +1278,7 @@ function renderChart() {{
       }},
     }});
   }}
+  renderDeltaBar();
 }}
 
 function renderNewsAndCal() {{
@@ -1195,6 +1385,16 @@ document.getElementById("overlaySelect").addEventListener("change", renderChart)
 document.getElementById("singleSelect").addEventListener("change", renderChart);
 document.getElementById("compareSelect2").addEventListener("change", renderChart);
 document.getElementById("compareSelect3").addEventListener("change", renderChart);
+document.getElementById("btnDelta").addEventListener("click", () => {{
+  deltaMode = !deltaMode;
+  deltaA = null;
+  deltaB = null;
+  const btn = document.getElementById("btnDelta");
+  btn.classList.toggle("active", deltaMode);
+  btn.textContent = deltaMode ? "📏 Delta: ON" : "📏 Delta";
+  renderDeltaBar();
+  if (chartInstance) chartInstance.update("none");
+}});
 document.getElementById("btnEvents").addEventListener("click", () => {{
   showEvents = !showEvents;
   const btn = document.getElementById("btnEvents");
@@ -1215,7 +1415,7 @@ document.querySelectorAll("[data-range]").forEach(btn => {{
   btn.addEventListener("click", () => {{
     document.querySelectorAll("[data-range]").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
-    activeRangeYears = Number(btn.dataset.range);
+    activeRange = btn.dataset.range;
     renderChart();
   }});
 }});

@@ -33,6 +33,7 @@ from data_fetcher import (
     fetch_rss_news,
     fetch_sp500_long_history,
     fetch_sp500_pe_best_effort,
+    fetch_yahoo_intraday,
     fetch_yahoo_series,
 )
 from analyzer import analyze_all, build_two_month_calendar
@@ -92,6 +93,15 @@ def main():
         finra_future = pool.submit(fetch_finra_margin_data, use_cache)
         pe_future = pool.submit(fetch_sp500_pe_best_effort, use_cache)
         news_future = pool.submit(fetch_rss_news, NEWS_FEEDS, 5, use_cache)
+        intraday_syms = [
+            (c["id"], c["symbol"] if c["source"] == "yahoo" else c["fallback_symbol"])
+            for c in INDICATORS
+            if c["id"] in ("SP500", "NDX", "RUT", "GOLD", "WTI_OIL", "DXY", "VIX", "MOVE")
+        ]
+        intraday_futures = {
+            pool.submit(lambda pair: (pair[0], fetch_yahoo_intraday(pair[1], use_cache=use_cache)), pair): pair[0]
+            for pair in intraday_syms
+        }
 
         fetched_map = {}
         for fut in as_completed(futures):
@@ -107,6 +117,12 @@ def main():
         for fk, fs in finra_map.items():
             if fs is not None and not fs.empty:
                 raw_series[fk] = fs
+
+        intraday_map = {}
+        for fut in as_completed(intraday_futures):
+            iid_i, ipts = fut.result()
+            if ipts:
+                intraday_map[iid_i] = ipts
 
         pe_info = pe_future.result()
         news = news_future.result()
@@ -136,7 +152,7 @@ def main():
 
     print("\nAnalyzing trends, 2-month calendar, and bilingual regime brief...")
     results_by_id, series_by_id, pillar_scores, brief = analyze_all(
-        INDICATORS, PILLARS, raw_series, pe_info
+        INDICATORS, PILLARS, raw_series, pe_info, intraday_map=intraday_map
     )
     monthly_calendar = build_two_month_calendar(OFFICIAL_RELEASES)
 
