@@ -1253,61 +1253,112 @@ function renderChart() {{
       }});
     }}
   }} else {{
-    // Preset Compare mode (Auto Same-Scale for compatible units, Dual-Axis otherwise)
+    // Preset Compare mode (supports 2-4 series with smart shared-axis grouping)
     btnNorm.style.display = "none";
     const oid = document.getElementById("overlaySelect").value;
     const ov = DATA.overlays.find(x => x.id === oid);
     if (!ov) return;
-    const left = DATA.indicators.find(x => x.id === ov.left_id);
-    const right = DATA.indicators.find(x => x.id === ov.right_id);
-    if (!left || !right) return;
 
-    const lPts = getSeriesPoints(left, activeRange).pts;
-    const rPts = getSeriesPoints(right, activeRange).pts;
-    const lMap = new Map(lPts.map(p => [keyOf(p.d), p.v]));
-    const rMap = new Map(rPts.map(p => [keyOf(p.d), p.v]));
-    const xKeys = Array.from(new Set([...lMap.keys(), ...rMap.keys()])).sort();
+    const palette = ["#38bdf8", "#f59e0b", "#a78bfa", "#34d399"];
+    const specList = (ov.series && ov.series.length)
+      ? ov.series
+      : [{{ id: ov.left_id, axis: "y" }}, {{ id: ov.right_id, axis: "y1" }}];
+    const items = specList.map(sp => ({{
+      spec: sp,
+      ind: DATA.indicators.find(x => x.id === sp.id),
+    }})).filter(x => x.ind);
+    if (!items.length) return;
+
+    const maps = items.map(({{ spec, ind }}) => {{
+      const pts = getSeriesPoints(ind, activeRange).pts;
+      const sf = spec.scale_factor || 1;
+      return new Map(pts.map(p => [keyOf(p.d), sf === 1 ? p.v : Number((p.v * sf).toFixed(4))]));
+    }});
+    const xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
     const visEvents = getVisibleEvents(xKeys);
     renderEventStrip(visEvents);
 
-    const dL = xKeys.map(m => lMap.has(m) ? lMap.get(m) : null);
-    const dR = xKeys.map(m => rMap.has(m) ? rMap.get(m) : null);
-    const autoShared = shouldShareScale(left, right, dL, dR);
-    const sharedScale = axisOverride === "auto" ? autoShared : axisOverride === "shared";
-    lastSharedScale = sharedScale;
-    updateAxisModeButton(btnAxis, true, sharedScale);
+    const seriesData = maps.map(m => xKeys.map(k => m.has(k) ? m.get(k) : null));
+    const isTwoSeries = (items.length === 2);
+
+    let sharedScale = false;
+    let hasRightAxis = false;
+    let combinedLines = [];
+    let combinedPills = [];
+
+    if (isTwoSeries) {{
+      const autoShared = shouldShareScale(items[0].ind, items[1].ind, seriesData[0], seriesData[1]);
+      sharedScale = axisOverride === "auto" ? autoShared : axisOverride === "shared";
+      lastSharedScale = sharedScale;
+      hasRightAxis = !sharedScale;
+      updateAxisModeButton(btnAxis, true, sharedScale);
+
+      const lTh = sharedScale ? getThresholdLines(items[0].ind, "y", items[0].ind.name_en.split(" ")[0]) : getThresholdLines(items[0].ind, "y", "(L)");
+      const rTh = sharedScale ? getThresholdLines(items[1].ind, "y", items[1].ind.name_en.split(" ")[0]) : getThresholdLines(items[1].ind, "y1", "(R)");
+      combinedLines = [...lTh.lines, ...rTh.lines];
+      combinedPills = [...lTh.pills, ...rTh.pills];
+    }} else {{
+      hasRightAxis = items.some(x => x.spec.axis === "y1");
+      sharedScale = !hasRightAxis;
+      lastSharedScale = sharedScale;
+      updateAxisModeButton(btnAxis, false, sharedScale);
+    }}
 
     const scaleTag = sharedScale
       ? ` <span style="color:var(--accent);font-size:0.78rem;">[Same Scale / 동일 축]</span>`
-      : ` <span style="color:var(--muted);font-size:0.78rem;">[Dual Axis / 이중 축]</span>`;
+      : ` <span style="color:var(--muted);font-size:0.78rem;">[Dual Axis / 좌·우 축]</span>`;
     document.getElementById("chartNote").innerHTML = bi(ov.note_en, ov.note_kr) + scaleTag;
 
-    const lTh = sharedScale ? getThresholdLines(left, "y", left.name_en.split(" ")[0]) : getThresholdLines(left, "y", "(L)");
-    const rTh = sharedScale ? getThresholdLines(right, "y", right.name_en.split(" ")[0]) : getThresholdLines(right, "y1", "(R)");
-    const combinedLines = [...lTh.lines, ...rTh.lines];
-    const combinedPills = [...lTh.pills, ...rTh.pills];
-    pillsEl.innerHTML = combinedPills.length
-      ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
-      : `<span class="th-pill neutral">${{sharedScale ? "Shared Y-Axis comparison" : "Dual-Axis comparison"}} — switch to Single / Compare 2 for custom pairs</span>`;
+    if (combinedPills.length) {{
+      pillsEl.innerHTML = combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("");
+    }} else if (!isTwoSeries) {{
+      const leftNames = items.filter(x => (sharedScale || x.spec.axis !== "y1")).map(x => x.spec.label_override || `${{x.ind.name_en}} (${{x.ind.unit}})`).join(" • ");
+      const rightNames = items.filter(x => (!sharedScale && x.spec.axis === "y1")).map(x => x.spec.label_override || `${{x.ind.name_en}} (${{x.ind.unit}})`).join(" • ");
+      pillsEl.innerHTML = sharedScale
+        ? `<span class="th-pill neutral">Shared Y-Axis: ${{leftNames}}</span>`
+        : `<span class="th-pill neutral">Left Axis (L): ${{leftNames}}</span><span class="th-pill neutral">Right Axis (R): ${{rightNames}}</span>`;
+    }} else {{
+      pillsEl.innerHTML = `<span class="th-pill neutral">${{sharedScale ? "Shared Y-Axis comparison" : "Dual-Axis comparison"}} — switch to Single / Compare 2 for custom pairs</span>`;
+    }}
 
-    const datasets = sharedScale
-      ? [
-          {{ label: `${{left.name_en}} (${{left.unit}})`, data: dL, yAxisID: "y", borderColor: "#38bdf8", pointRadius: 0, borderWidth: 2, spanGaps: true }},
-          {{ label: `${{right.name_en}} (${{right.unit}})`, data: dR, yAxisID: "y", borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2, spanGaps: true }},
-        ]
-      : [
-          {{ label: `${{left.name_en}} (L)`, data: dL, yAxisID: "y", borderColor: "#38bdf8", pointRadius: 0, borderWidth: 2, spanGaps: true }},
-          {{ label: `${{right.name_en}} (R)`, data: dR, yAxisID: "y1", borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2, spanGaps: true }},
-        ];
+    const datasets = items.map(({{ spec, ind }}, idx) => {{
+      const yId = sharedScale ? "y" : (spec.axis === "y1" ? "y1" : "y");
+      const baseLbl = spec.label_override || ind.name_en;
+      const lbl = sharedScale
+        ? (spec.label_override ? baseLbl : `${{baseLbl}} (${{ind.unit}})`)
+        : `${{baseLbl}} (${{yId === "y1" ? "R" : "L"}})`;
+      return {{
+        label: lbl,
+        data: seriesData[idx],
+        yAxisID: yId,
+        borderColor: palette[idx % palette.length],
+        pointRadius: 0,
+        borderWidth: 2,
+        spanGaps: true,
+      }};
+    }});
 
     const scalesCfg = {{
       x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.08)" }} }},
     }};
-    if (sharedScale) {{
-      scalesCfg.y = {{ type: (useLogScale && canUseLog(dL.concat(dR))) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#e2e8f0" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
-    }} else {{
-      scalesCfg.y = {{ type: (useLogScale && canUseLog(dL)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#38bdf8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
-      scalesCfg.y1 = {{ type: (useLogScale && canUseLog(dR)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: "#f59e0b" }}, grid: {{ drawOnChartArea: false }} }};
+    const leftVals = datasets.filter(d => d.yAxisID === "y").flatMap(d => d.data);
+    const rightVals = datasets.filter(d => d.yAxisID === "y1").flatMap(d => d.data);
+    const leftColor = datasets.filter(d => d.yAxisID === "y").length === 1 ? palette[0] : "#e2e8f0";
+    const rightColor = datasets.filter(d => d.yAxisID === "y1").length === 1 ? datasets.find(d => d.yAxisID === "y1").borderColor : "#f59e0b";
+
+    scalesCfg.y = {{
+      type: (useLogScale && canUseLog(leftVals)) ? "logarithmic" : "linear",
+      position: "left",
+      ticks: {{ color: leftColor }},
+      grid: {{ color: "rgba(148,163,184,0.1)" }},
+    }};
+    if (hasRightAxis) {{
+      scalesCfg.y1 = {{
+        type: (useLogScale && canUseLog(rightVals)) ? "logarithmic" : "linear",
+        position: "right",
+        ticks: {{ color: rightColor }},
+        grid: {{ drawOnChartArea: false }},
+      }};
     }}
 
     chartInstance = new Chart(ctx, {{
