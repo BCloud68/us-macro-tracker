@@ -17,6 +17,7 @@ def build_dashboard(
     news: list[dict],
     calendar_events: list[dict],
     monthly_calendar: list[dict] | None = None,
+    market_events: list[dict] | None = None,
 ):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -29,6 +30,7 @@ def build_dashboard(
         "news": news,
         "calendar": calendar_events,
         "monthly_calendar": monthly_calendar or [],
+        "market_events": market_events or [],
     }
     data_json = json.dumps(payload, ensure_ascii=False)
 
@@ -182,7 +184,13 @@ def build_dashboard(
   .trend-down {{ color: #f87171; font-weight: 700; }}
   .trend-flat {{ color: var(--muted); }}
 
-  .chart-box {{ position: relative; height: 410px; width: 100%; margin-top: 12px; }}
+  .chart-box {{ position: relative; height: 440px; width: 100%; margin-top: 12px; }}
+  .compare-row {{ display: none; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }}
+  .compare-row.open {{ display: flex; }}
+  .compare-row select {{ background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 0.84rem; }}
+  .event-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }}
+  .event-chip {{ font-size: 0.74rem; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: #e2e8f0; display: inline-flex; align-items: center; gap: 5px; }}
+  .event-dot {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
   .glossary-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 12px; }}
   .gl-card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }}
   .gl-card h4 {{ margin: 0 0 2px; font-size: 0.96rem; }}
@@ -344,12 +352,16 @@ def build_dashboard(
     <div class="card">
       <div class="controls">
         <select id="chartMode">
-          <option value="overlay">Dual-Axis Overlay (핵심 비교 차트)</option>
-          <option value="single">Single Indicator (개별 지표 + 기준선)</option>
+          <option value="overlay">Dual-Axis Preset (핵심 비교 차트)</option>
+          <option value="single">Single / Custom Compare (개별 · 2~3개 비교)</option>
         </select>
         <select id="overlaySelect"></select>
         <select id="singleSelect" style="display:none;"></select>
-        <div style="display:flex;gap:4px;margin-left:auto;">
+        <div style="display:flex;gap:4px;flex-wrap:wrap;margin-left:auto;align-items:center;">
+          <button class="pill-btn active" id="btnEvents" title="Toggle major historical US market events">📌 Events: ON</button>
+          <button class="pill-btn" id="btnLog" title="Toggle logarithmic Y-axis (best for long-term MAX charts)">Log Scale</button>
+          <button class="pill-btn" id="btnNormalize" style="display:none;" title="Normalize all compared series to 100 at start">Index=100</button>
+          <span style="width:6px;"></span>
           <button class="pill-btn" data-range="1">1Y</button>
           <button class="pill-btn" data-range="3">3Y</button>
           <button class="pill-btn active" data-range="5">5Y</button>
@@ -357,11 +369,17 @@ def build_dashboard(
           <button class="pill-btn" data-range="99">MAX</button>
         </div>
       </div>
+      <div id="compareRow" class="compare-row">
+        <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Compare (Optional):</span>
+        <select id="compareSelect2"></select>
+        <select id="compareSelect3"></select>
+      </div>
       <div id="chartNote" style="font-size:0.84rem;color:#cbd5e1;margin-top:4px;"></div>
       <div id="thresholdPills" class="th-pills"></div>
       <div class="chart-box">
         <canvas id="mainChart"></canvas>
       </div>
+      <div id="eventStrip" class="event-strip" style="display:none;"></div>
     </div>
   </section>
 
@@ -411,7 +429,76 @@ let LANG = "both";
 let sortKey = "pillar";
 let sortAsc = true;
 let activeRangeYears = 5;
+let showEvents = true;
+let useLogScale = false;
+let useNormalized = false;
 let chartInstance = null;
+
+// Inline Chart.js plugin to draw major historical US market events (auto-filtered to visible duration)
+const marketEventsPlugin = {{
+  id: "marketEvents",
+  afterDatasetsDraw(chart, args, pluginOptions) {{
+    if (!pluginOptions || !pluginOptions.show) return;
+    const events = pluginOptions.events || [];
+    if (!events.length) return;
+    const {{ ctx, chartArea, scales }} = chart;
+    const xScale = scales.x;
+    if (!chartArea || !xScale) return;
+    const labels = chart.data.labels || [];
+    if (!labels.length) return;
+
+    ctx.save();
+    let drawnIdx = 0;
+    events.forEach(ev => {{
+      // Find first label >= ev.date (YYYY-MM)
+      let idx = -1;
+      for (let i = 0; i < labels.length; i++) {{
+        if (String(labels[i]).slice(0, 7) >= ev.date) {{ idx = i; break; }}
+      }}
+      if (idx < 0) return;
+      const xPos = xScale.getPixelForValue(idx);
+      if (xPos < chartArea.left || xPos > chartArea.right) return;
+
+      // Vertical dashed marker line
+      ctx.beginPath();
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = ev.color || "#f87171";
+      ctx.globalAlpha = 0.55;
+      ctx.moveTo(xPos, chartArea.top);
+      ctx.lineTo(xPos, chartArea.bottom);
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
+      ctx.setLineDash([]);
+
+      // Staggered top label pill (3 lanes to prevent overlap on MAX)
+      const yr = ev.date.slice(0, 4);
+      const lbl = LANG === "kr" ? `${{yr}} ${{ev.label_kr}}` : `${{yr}} ${{ev.label_en}}`;
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+      const tw = ctx.measureText(lbl).width;
+      const padX = 5, boxH = 16;
+      const lane = drawnIdx % 3;
+      const by = chartArea.top + 5 + lane * 19;
+      let bx = xPos - (tw + padX * 2) / 2;
+      if (bx < chartArea.left + 2) bx = chartArea.left + 2;
+      if (bx + tw + padX * 2 > chartArea.right - 2) bx = chartArea.right - tw - padX * 2 - 2;
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+      ctx.strokeStyle = ev.color || "#f87171";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw + padX * 2, boxH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#f1f5f9";
+      ctx.textBaseline = "middle";
+      ctx.fillText(lbl, bx + padX, by + boxH / 2);
+      drawnIdx++;
+    }});
+    ctx.restore();
+  }}
+}};
 
 // Inline Chart.js plugin to draw horizontal dashed threshold lines + labels
 const thresholdLinesPlugin = {{
@@ -607,8 +694,15 @@ function populateFilters() {{
     DATA.overlays.map(o => `<option value="${{o.id}}">${{o.title_en}} — ${{o.title_kr}}</option>`).join("");
 
   const withHist = DATA.indicators.filter(x => x.history_pts && x.history_pts.length > 5);
-  document.getElementById("singleSelect").innerHTML =
-    withHist.map(x => `<option value="${{x.id}}">${{x.name_en}} (${{x.name_kr}})</option>`).join("");
+  const indOpts = withHist.map(x => `<option value="${{x.id}}">${{x.name_en}} (${{x.name_kr}})</option>`).join("");
+  const s1 = document.getElementById("singleSelect");
+  s1.innerHTML = indOpts;
+  if (withHist.some(x => x.id === "SP500")) s1.value = "SP500";
+
+  document.getElementById("compareSelect2").innerHTML =
+    `<option value="">+ Compare #2 (Optional / 비교 지표 2)</option>` + indOpts;
+  document.getElementById("compareSelect3").innerHTML =
+    `<option value="">+ Compare #3 (Optional / 비교 지표 3)</option>` + indOpts;
 }}
 
 function renderMatrix() {{
@@ -726,65 +820,206 @@ function filterByYears(pts, years) {{
   return pts.filter(p => new Date(p.d) >= cutoff);
 }}
 
+function getVisibleEvents(labels) {{
+  if (!showEvents || !labels || !labels.length) return [];
+  const startYM = String(labels[0]).slice(0, 7);
+  const endYM = String(labels[labels.length - 1]).slice(0, 7);
+  return (DATA.market_events || []).filter(ev => ev.date >= startYM && ev.date <= endYM);
+}}
+
+function renderEventStrip(visibleEvents) {{
+  const el = document.getElementById("eventStrip");
+  if (!showEvents || !visibleEvents.length) {{
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }}
+  el.style.display = "flex";
+  el.innerHTML = visibleEvents.map(ev => {{
+    const txt = LANG === "kr" ? `${{ev.date.slice(0,4)}} ${{ev.label_kr}}` : (LANG === "en" ? `${{ev.date.slice(0,4)}} ${{ev.label_en}}` : `${{ev.date.slice(0,4)}} ${{ev.label_en}} (${{ev.label_kr}})`);
+    return `<span class="event-chip"><span class="event-dot" style="background:${{ev.color || '#f87171'}};"></span>${{txt}}</span>`;
+  }}).join("");
+}}
+
+function canUseLog(vals) {{
+  const valid = vals.filter(v => v !== null && v !== undefined && !Number.isNaN(v));
+  return valid.length > 0 && Math.min(...valid) > 0;
+}}
+
 function renderChart() {{
   const mode = document.getElementById("chartMode").value;
   document.getElementById("overlaySelect").style.display = mode === "overlay" ? "inline-block" : "none";
   document.getElementById("singleSelect").style.display = mode === "single" ? "inline-block" : "none";
+  document.getElementById("compareRow").classList.toggle("open", mode === "single");
 
+  const btnNorm = document.getElementById("btnNormalize");
   const ctx = document.getElementById("mainChart").getContext("2d");
   if (chartInstance) chartInstance.destroy();
 
   const pillsEl = document.getElementById("thresholdPills");
 
   if (mode === "single") {{
-    const id = document.getElementById("singleSelect").value;
-    const ind = DATA.indicators.find(x => x.id === id);
-    if (!ind) return;
-    const pts = filterByYears(ind.history_pts, activeRangeYears);
-    document.getElementById("chartNote").innerHTML =
-      `<strong>${{ind.full_name_en || ind.name_en}}</strong> — ` + bi(ind.glossary.impact_en, ind.glossary.impact_kr);
+    const id1 = document.getElementById("singleSelect").value;
+    const id2 = document.getElementById("compareSelect2").value;
+    const id3 = document.getElementById("compareSelect3").value;
+    const selectedIds = [id1, id2, id3].filter((v, i, a) => v && a.indexOf(v) === i);
+    const inds = selectedIds.map(id => DATA.indicators.find(x => x.id === id)).filter(Boolean);
+    if (!inds.length) return;
 
-    const thInfo = getThresholdLines(ind, "y", "");
-    pillsEl.innerHTML = thInfo.pills.length
-      ? thInfo.pills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
-      : `<span class="th-pill neutral">Reference / Trend series (no fixed Green/Red threshold)</span>`;
+    // Single indicator mode
+    if (inds.length === 1) {{
+      btnNorm.style.display = "none";
+      const ind = inds[0];
+      const pts = filterByYears(ind.history_pts, activeRangeYears);
+      const labels = pts.map(p => p.d);
+      const vals = pts.map(p => p.v);
+      const visEvents = getVisibleEvents(labels);
+      renderEventStrip(visEvents);
 
-    const vals = pts.map(p => p.v);
-    const thVals = thInfo.lines.map(l => l.value);
-    const allY = vals.concat(thVals);
-    const minY = Math.min(...allY), maxY = Math.max(...allY);
-    const pad = (maxY - minY) * 0.08 || 1;
+      document.getElementById("chartNote").innerHTML =
+        `<strong>${{ind.full_name_en || ind.name_en}}</strong> — ` + bi(ind.glossary.impact_en, ind.glossary.impact_kr);
 
-    chartInstance = new Chart(ctx, {{
-      type: "line",
-      data: {{
-        labels: pts.map(p => p.d),
-        datasets: [{{
-          label: `${{ind.name_en}} (${{ind.unit}})`,
-          data: vals,
-          borderColor: "#38bdf8",
-          backgroundColor: "rgba(56, 189, 248, 0.12)",
-          fill: true,
-          pointRadius: 0,
-          borderWidth: 2,
-          tension: 0.15,
-        }}],
-      }},
-      plugins: [thresholdLinesPlugin],
-      options: {{
-        responsive: true, maintainAspectRatio: false,
-        interaction: {{ mode: "index", intersect: false }},
-        plugins: {{
-          legend: {{ labels: {{ color: "#e2e8f0" }} }},
-          thresholdLines: {{ lines: thInfo.lines }},
+      const thInfo = getThresholdLines(ind, "y", "");
+      pillsEl.innerHTML = thInfo.pills.length
+        ? thInfo.pills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
+        : `<span class="th-pill neutral">Reference / Trend series (no fixed Green/Red threshold)</span>`;
+
+      const thVals = thInfo.lines.map(l => l.value);
+      const allY = vals.concat(thVals);
+      const minY = Math.min(...allY), maxY = Math.max(...allY);
+      const pad = (maxY - minY) * 0.08 || 1;
+      const logOk = useLogScale && canUseLog(vals);
+
+      chartInstance = new Chart(ctx, {{
+        type: "line",
+        data: {{
+          labels,
+          datasets: [{{
+            label: `${{ind.name_en}} (${{ind.unit}})`,
+            data: vals,
+            borderColor: "#38bdf8",
+            backgroundColor: "rgba(56, 189, 248, 0.12)",
+            fill: true,
+            pointRadius: 0,
+            borderWidth: 2,
+            tension: 0.15,
+          }}],
         }},
-        scales: {{
-          x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
-          y: {{ suggestedMin: minY - pad, suggestedMax: maxY + pad, ticks: {{ color: "#94a3b8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
+        plugins: [thresholdLinesPlugin, marketEventsPlugin],
+        options: {{
+          responsive: true, maintainAspectRatio: false,
+          interaction: {{ mode: "index", intersect: false }},
+          plugins: {{
+            legend: {{ labels: {{ color: "#e2e8f0" }} }},
+            thresholdLines: {{ lines: thInfo.lines }},
+            marketEvents: {{ show: showEvents, events: visEvents }},
+          }},
+          scales: {{
+            x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
+            y: logOk
+              ? {{ type: "logarithmic", ticks: {{ color: "#94a3b8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }}
+              : {{ suggestedMin: minY - pad, suggestedMax: maxY + pad, ticks: {{ color: "#94a3b8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
+          }},
         }},
-      }},
-    }});
+      }});
+    }} else {{
+      // Custom Multi-Indicator Comparison (2 or 3 indicators)
+      btnNorm.style.display = "inline-block";
+      const forceNorm = inds.length >= 3;
+      const normActive = forceNorm || useNormalized;
+      btnNorm.classList.toggle("active", normActive);
+      btnNorm.textContent = forceNorm ? "Index=100 (3-Series)" : (normActive ? "Index=100: ON" : "Index=100");
+
+      const colors = ["#38bdf8", "#f59e0b", "#a78bfa"];
+      const maps = inds.map(ind => {{
+        const fPts = filterByYears(ind.history_pts, activeRangeYears);
+        return new Map(fPts.map(p => [p.d.slice(0, 7), p.v]));
+      }});
+
+      let months = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
+      if (normActive) {{
+        const firstMonths = maps.map(m => Array.from(m.keys()).sort()[0]).filter(Boolean);
+        const commonStart = firstMonths.sort()[firstMonths.length - 1];
+        if (commonStart) months = months.filter(m => m >= commonStart);
+      }}
+
+      const visEvents = getVisibleEvents(months);
+      renderEventStrip(visEvents);
+
+      document.getElementById("chartNote").innerHTML =
+        `<strong>Custom Comparison (${{inds.length}} Indicators):</strong> ` +
+        inds.map((x, idx) => `<span style="color:${{colors[idx]}};font-weight:700;">${{x.name_en}}</span>`).join(" vs. ") +
+        (normActive ? ` — <em>Normalized to 100 at ${{months[0] || "start"}} (상대 비교 지수=100)</em>` : ` — <em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
+
+      let datasets = [];
+      let combinedLines = [];
+      let scalesCfg = {{
+        x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.08)" }} }},
+      }};
+
+      if (normActive) {{
+        pillsEl.innerHTML = `<span class="th-pill neutral">Index = 100 at ${{months[0] || "start"}} — compares relative % performance across ${{inds.length}} indicators</span>`;
+        datasets = inds.map((ind, idx) => {{
+          const raw = months.map(m => maps[idx].has(m) ? maps[idx].get(m) : null);
+          const base = raw.find(v => v !== null && v !== 0);
+          const normVals = raw.map(v => (v !== null && base) ? Number(((v / base) * 100).toFixed(2)) : null);
+          return {{
+            label: `${{ind.name_en}} (Idx=100)`,
+            data: normVals,
+            yAxisID: "y",
+            borderColor: colors[idx],
+            pointRadius: 0,
+            borderWidth: 2,
+            spanGaps: true,
+          }};
+        }});
+        const allNormVals = datasets.flatMap(d => d.data);
+        const logOk = useLogScale && canUseLog(allNormVals);
+        scalesCfg.y = {{
+          type: logOk ? "logarithmic" : "linear",
+          position: "left",
+          ticks: {{ color: "#e2e8f0" }},
+          grid: {{ color: "rgba(148,163,184,0.1)" }},
+        }};
+      }} else {{
+        // 2-series Dual-Axis mode
+        const lTh = getThresholdLines(inds[0], "y", "(L)");
+        const rTh = getThresholdLines(inds[1], "y1", "(R)");
+        combinedLines = [...lTh.lines, ...rTh.lines];
+        const combinedPills = [...lTh.pills, ...rTh.pills];
+        pillsEl.innerHTML = combinedPills.length
+          ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
+          : `<span class="th-pill neutral">Dual-Axis Custom Compare — click Index=100 for relative % growth comparison</span>`;
+
+        const d0 = months.map(m => maps[0].has(m) ? maps[0].get(m) : null);
+        const d1 = months.map(m => maps[1].has(m) ? maps[1].get(m) : null);
+        datasets = [
+          {{ label: `${{inds[0].name_en}} (L)`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[1].name_en}} (R)`, data: d1, yAxisID: "y1", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+        ];
+        scalesCfg.y = {{ type: (useLogScale && canUseLog(d0)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: colors[0] }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
+        scalesCfg.y1 = {{ type: (useLogScale && canUseLog(d1)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: colors[1] }}, grid: {{ drawOnChartArea: false }} }};
+      }}
+
+      chartInstance = new Chart(ctx, {{
+        type: "line",
+        data: {{ labels: months, datasets }},
+        plugins: [thresholdLinesPlugin, marketEventsPlugin],
+        options: {{
+          responsive: true, maintainAspectRatio: false,
+          interaction: {{ mode: "index", intersect: false }},
+          plugins: {{
+            legend: {{ labels: {{ color: "#e2e8f0" }} }},
+            thresholdLines: {{ lines: combinedLines }},
+            marketEvents: {{ show: showEvents, events: visEvents }},
+          }},
+          scales: scalesCfg,
+        }},
+      }});
+    }}
   }} else {{
+    // Preset Dual-Axis Overlay mode
+    btnNorm.style.display = "none";
     const oid = document.getElementById("overlaySelect").value;
     const ov = DATA.overlays.find(x => x.id === oid);
     if (!ov) return;
@@ -799,13 +1034,18 @@ function renderChart() {{
     const combinedPills = [...lTh.pills, ...rTh.pills];
     pillsEl.innerHTML = combinedPills.length
       ? combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("")
-      : `<span class="th-pill neutral">Overlay comparison — switch to Single Indicator view for individual thresholds</span>`;
+      : `<span class="th-pill neutral">Overlay comparison — switch to Single / Custom Compare for 2~3 indicators</span>`;
 
     const lPts = filterByYears(left.history_pts, activeRangeYears);
     const rPts = filterByYears(right.history_pts, activeRangeYears);
     const lMap = new Map(lPts.map(p => [p.d.slice(0, 7), p.v]));
     const rMap = new Map(rPts.map(p => [p.d.slice(0, 7), p.v]));
     const months = Array.from(new Set([...lMap.keys(), ...rMap.keys()])).sort();
+    const visEvents = getVisibleEvents(months);
+    renderEventStrip(visEvents);
+
+    const dL = months.map(m => lMap.has(m) ? lMap.get(m) : null);
+    const dR = months.map(m => rMap.has(m) ? rMap.get(m) : null);
 
     chartInstance = new Chart(ctx, {{
       type: "line",
@@ -814,7 +1054,7 @@ function renderChart() {{
         datasets: [
           {{
             label: `${{left.name_en}} (L)`,
-            data: months.map(m => lMap.has(m) ? lMap.get(m) : null),
+            data: dL,
             yAxisID: "y",
             borderColor: "#38bdf8",
             pointRadius: 0,
@@ -823,7 +1063,7 @@ function renderChart() {{
           }},
           {{
             label: `${{right.name_en}} (R)`,
-            data: months.map(m => rMap.has(m) ? rMap.get(m) : null),
+            data: dR,
             yAxisID: "y1",
             borderColor: "#f59e0b",
             pointRadius: 0,
@@ -832,18 +1072,19 @@ function renderChart() {{
           }},
         ],
       }},
-      plugins: [thresholdLinesPlugin],
+      plugins: [thresholdLinesPlugin, marketEventsPlugin],
       options: {{
         responsive: true, maintainAspectRatio: false,
         interaction: {{ mode: "index", intersect: false }},
         plugins: {{
           legend: {{ labels: {{ color: "#e2e8f0" }} }},
           thresholdLines: {{ lines: combinedLines }},
+          marketEvents: {{ show: showEvents, events: visEvents }},
         }},
         scales: {{
           x: {{ ticks: {{ color: "#94a3b8", maxTicksLimit: 10 }}, grid: {{ color: "rgba(148,163,184,0.08)" }} }},
-          y: {{ type: "linear", position: "left", ticks: {{ color: "#38bdf8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
-          y1: {{ type: "linear", position: "right", ticks: {{ color: "#f59e0b" }}, grid: {{ drawOnChartArea: false }} }},
+          y: {{ type: (useLogScale && canUseLog(dL)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#38bdf8" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }},
+          y1: {{ type: (useLogScale && canUseLog(dR)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: "#f59e0b" }}, grid: {{ drawOnChartArea: false }} }},
         }},
       }},
     }});
@@ -952,6 +1193,24 @@ document.getElementById("glossaryPillar").addEventListener("change", renderGloss
 document.getElementById("chartMode").addEventListener("change", renderChart);
 document.getElementById("overlaySelect").addEventListener("change", renderChart);
 document.getElementById("singleSelect").addEventListener("change", renderChart);
+document.getElementById("compareSelect2").addEventListener("change", renderChart);
+document.getElementById("compareSelect3").addEventListener("change", renderChart);
+document.getElementById("btnEvents").addEventListener("click", () => {{
+  showEvents = !showEvents;
+  const btn = document.getElementById("btnEvents");
+  btn.classList.toggle("active", showEvents);
+  btn.textContent = showEvents ? "📌 Events: ON" : "📌 Events: OFF";
+  renderChart();
+}});
+document.getElementById("btnLog").addEventListener("click", () => {{
+  useLogScale = !useLogScale;
+  document.getElementById("btnLog").classList.toggle("active", useLogScale);
+  renderChart();
+}});
+document.getElementById("btnNormalize").addEventListener("click", () => {{
+  useNormalized = !useNormalized;
+  renderChart();
+}});
 document.querySelectorAll("[data-range]").forEach(btn => {{
   btn.addEventListener("click", () => {{
     document.querySelectorAll("[data-range]").forEach(b => b.classList.remove("active"));

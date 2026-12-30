@@ -265,18 +265,24 @@ def analyze_all(
         if not df_mmf.empty:
             series_by_id["MMF_TO_MKTCAP"] = (df_mmf["mmf"] / df_mmf["w"]) * 100.0
 
-    # 2f. S&P 500 P/E (current snapshot) & Implied ERP
-    pe_val, pe_note = pe_info
+    # 2f. S&P 500 Trailing & Forward P/E (current snapshots) & Implied ERP
+    if isinstance(pe_info, dict):
+        tr_pe_val, tr_pe_note = pe_info.get("trailing", (None, "Unavailable"))
+        fw_pe_val, fw_pe_note = pe_info.get("forward", (None, "Unavailable"))
+    else:
+        tr_pe_val, tr_pe_note = pe_info
+        fw_pe_val, fw_pe_note = None, "Unavailable"
     dgs10_s = series_by_id.get("DGS10", pd.Series(dtype=float))
     dgs10_latest = float(dgs10_s.iloc[-1]) if not dgs10_s.empty else None
+    today_str = datetime.now().strftime("%Y-%m-%d")
 
     # 3. Build rich result dict for every indicator
     for cfg in indicators:
         iid = cfg["id"]
-        if iid == "SP500_FWD_PE":
+        if iid == "SP500_TRAILING_PE":
             metrics = {
-                "latest": round(pe_val, 2) if pe_val is not None else None,
-                "date": datetime.now().strftime("%Y-%m-%d") if pe_val is not None else None,
+                "latest": round(tr_pe_val, 2) if tr_pe_val is not None else None,
+                "date": today_str if tr_pe_val is not None else None,
                 "chg_1m": None,
                 "chg_3m": None,
                 "chg_1y": None,
@@ -284,18 +290,35 @@ def analyze_all(
                 "percentile": None,
                 "zscore": None,
                 "trend_dir": "flat",
-                "signal": evaluate_signal(pe_val, cfg),
+                "signal": evaluate_signal(tr_pe_val, cfg),
                 "history_pts": [],
-                "source_note": pe_note,
+                "source_note": tr_pe_note,
+            }
+        elif iid == "SP500_FWD_PE":
+            metrics = {
+                "latest": round(fw_pe_val, 2) if fw_pe_val is not None else None,
+                "date": today_str if fw_pe_val is not None else None,
+                "chg_1m": None,
+                "chg_3m": None,
+                "chg_1y": None,
+                "chg_is_pct": False,
+                "percentile": None,
+                "zscore": None,
+                "trend_dir": "flat",
+                "signal": evaluate_signal(fw_pe_val, cfg),
+                "history_pts": [],
+                "source_note": fw_pe_note,
             }
         elif iid == "ERP":
             erp_val = None
-            if pe_val and pe_val > 0 and dgs10_latest is not None:
-                earnings_yield = (1.0 / pe_val) * 100.0
+            base_pe = fw_pe_val if (fw_pe_val and fw_pe_val > 0) else tr_pe_val
+            erp_basis = "Forward Earnings Yield (1/Fwd PE)" if (fw_pe_val and fw_pe_val > 0) else "Trailing Earnings Yield (1/TTM PE)"
+            if base_pe and base_pe > 0 and dgs10_latest is not None:
+                earnings_yield = (1.0 / base_pe) * 100.0
                 erp_val = earnings_yield - dgs10_latest
             metrics = {
                 "latest": round(erp_val, 2) if erp_val is not None else None,
-                "date": datetime.now().strftime("%Y-%m-%d") if erp_val is not None else None,
+                "date": today_str if erp_val is not None else None,
                 "chg_1m": None,
                 "chg_3m": None,
                 "chg_1y": None,
@@ -305,7 +328,7 @@ def analyze_all(
                 "trend_dir": "flat",
                 "signal": evaluate_signal(erp_val, cfg),
                 "history_pts": [],
-                "source_note": "Earnings Yield (1/PE) − 10Y Treasury Yield",
+                "source_note": f"{erp_basis} − 10Y Treasury Yield",
             }
         else:
             metrics = _compute_metrics_for_series(series_by_id.get(iid, pd.Series(dtype=float)), cfg)
@@ -374,6 +397,7 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
     hy = results.get("HY_SPREAD", {})
     vix = results.get("VIX", {})
     erp = results.get("ERP", {})
+    tr_pe = results.get("SP500_TRAILING_PE", {})
     pe = results.get("SP500_FWD_PE", {})
     buffett = results.get("BUFFETT_PROXY", {})
     gold = results.get("GOLD", {})
@@ -420,7 +444,7 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
         f"Labor Market: Unemployment stands at {_fmt(unrate)} with weekly initial jobless claims at {_fmt(icsa)} (watch >250k–300k for cooling).",
         f"Rates & Curve: 10Y Treasury yields {_fmt(dgs10)}, 10Y–2Y spread is {_fmt(spread)}, and 10Y Real Yield (TIPS) is {_fmt(real10)}.",
         f"Credit & Stress: High-Yield credit spreads are {_fmt(hy)} and VIX is {_fmt(vix)} — {'credit markets are calm.' if (hy_v or 0) < 4.0 else 'elevated credit caution.'}",
-        f"Valuation & Gold: S&P 500 P/E sits near {_fmt(pe)} (implied ERP {_fmt(erp)}), Buffett Indicator proxy is {_fmt(buffett)}, and Gold trades near {_fmt(gold)}.",
+        f"Valuation & Gold: S&P 500 Forward P/E is {_fmt(pe)} vs. Trailing P/E {_fmt(tr_pe)} (implied ERP {_fmt(erp)}), Buffett Indicator is {_fmt(buffett)}, and Gold trades near {_fmt(gold)}.",
         f"Leverage & Cash: FINRA Margin Debt YoY is {_fmt(margin_yoy)} ({_fmt(margin_gdp)} of GDP), Brokerage Cash/Margin ratio is {_fmt(cash_margin)}, Retail MMF cash is {_fmt(retail_mmf)}, and Total MMF / Market Cap is {_fmt(mmf_ratio)}.",
     ]
 
@@ -429,7 +453,7 @@ def _build_bilingual_brief(results: dict, pillar_scores: dict) -> dict:
         f"고용 시장: 실업률은 {_fmt(unrate)}, 주간 신규 실업수당 청구는 {_fmt(icsa)} 수준입니다 (25만~30만 건 상향 돌파 여부 주시).",
         f"금리 및 곡선: 미국 국채 10년물 금리는 {_fmt(dgs10)}, 장단기 금리차(10Y-2Y)는 {_fmt(spread)}, 10년 실질금리(TIPS)는 {_fmt(real10)}입니다.",
         f"신용 및 변동성: 하이일드 스프레드는 {_fmt(hy)}, VIX 지수는 {_fmt(vix)}로 {'신용시장은 비교적 안정적입니다.' if (hy_v or 0) < 4.0 else '신용 위험에 대한 경계가 필요합니다.'}",
-        f"밸류에이션 및 금: S&P 500 PER은 {_fmt(pe)} (주식위험프리미엄 ERP {_fmt(erp)}), 버핏 지수는 {_fmt(buffett)}, 금 가격은 {_fmt(gold)} 부근입니다.",
+        f"밸류에이션 및 금: S&P 500 선행 PER은 {_fmt(pe)}, 후행 PER은 {_fmt(tr_pe)} (주식위험프리미엄 ERP {_fmt(erp)}), 버핏 지수는 {_fmt(buffett)}, 금 가격은 {_fmt(gold)} 부근입니다.",
         f"신용거래 및 대기현금: FINRA 신용융자 전년비는 {_fmt(margin_yoy)} (GDP 대비 {_fmt(margin_gdp)}), 증권계좌 예탁금/신용 비율은 {_fmt(cash_margin)}, 개인 MMF는 {_fmt(retail_mmf)}, 전체 MMF/시총 비율은 {_fmt(mmf_ratio)}입니다.",
     ]
 

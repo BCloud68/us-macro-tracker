@@ -21,6 +21,7 @@ from indicators import (
     CALENDAR_EVENTS,
     CHART_OVERLAYS,
     INDICATORS,
+    MARKET_EVENTS,
     NEWS_FEEDS,
     OFFICIAL_RELEASES,
     PILLARS,
@@ -28,7 +29,9 @@ from indicators import (
 from data_fetcher import (
     fetch_finra_margin_data,
     fetch_fred_series,
+    fetch_ndx_long_history,
     fetch_rss_news,
+    fetch_sp500_long_history,
     fetch_sp500_pe_best_effort,
     fetch_yahoo_series,
 )
@@ -59,7 +62,12 @@ def main():
         iid = cfg["id"]
         src = cfg["source"]
         sym = cfg["symbol"]
-        s = fetch_fred_series(sym, use_cache=use_cache) if src == "fred" else fetch_yahoo_series(sym, use_cache=use_cache)
+        if iid == "SP500":
+            s = fetch_sp500_long_history(use_cache=use_cache)
+        elif iid == "NDX":
+            s = fetch_ndx_long_history(use_cache=use_cache)
+        else:
+            s = fetch_fred_series(sym, use_cache=use_cache) if src == "fred" else fetch_yahoo_series(sym, use_cache=use_cache)
         if (s is None or s.empty) and cfg.get("fallback_source"):
             fb_src = cfg["fallback_source"]
             fb_sym = cfg["fallback_symbol"]
@@ -120,7 +128,10 @@ def main():
     else:
         print(f"  [--] {'FINRA_MARGIN_STATS':<22} (unavailable)")
 
-    print(f"\n  S&P 500 P/E: {pe_info[0]} ({pe_info[1]})")
+    tr_v, tr_n = pe_info.get("trailing", (None, "Unavailable"))
+    fw_v, fw_n = pe_info.get("forward", (None, "Unavailable"))
+    print(f"\n  S&P 500 Trailing P/E: {tr_v} ({tr_n})")
+    print(f"  S&P 500 Forward P/E : {fw_v} ({fw_n})")
     print(f"  News headlines fetched: {len(news)}")
 
     print("\nAnalyzing trends, 2-month calendar, and bilingual regime brief...")
@@ -157,6 +168,7 @@ def main():
         news,
         CALENDAR_EVENTS,
         monthly_calendar=monthly_calendar,
+        market_events=MARKET_EVENTS,
     )
 
     print("Syncing docs/ folder for GitHub Pages...")

@@ -110,12 +110,12 @@ def fetch_fred_series(series_id: str, use_cache: bool = True) -> pd.Series | Non
         return None
 
 
-def fetch_yahoo_series(symbol: str, range_str: str = "20y", use_cache: bool = True) -> pd.Series | None:
+def fetch_yahoo_series(symbol: str, range_str: str = "20y", use_cache: bool = True, cache_suffix: str = "") -> pd.Series | None:
     """Fetch daily closing prices from Yahoo Finance v8 chart endpoint (rate-limit safe)."""
     global _LAST_YAHOO_TS
     _ensure_cache_dir()
     safe_sym = re.sub(r"[^A-Za-z0-9_.-]", "_", symbol)
-    cache_path = os.path.join(CACHE_DIR, f"yahoo_{safe_sym}.json")
+    cache_path = os.path.join(CACHE_DIR, f"yahoo_{safe_sym}{cache_suffix}.json")
     raw_json = None
 
     if use_cache and _is_cache_fresh(cache_path):
@@ -173,54 +173,215 @@ def fetch_yahoo_series(symbol: str, range_str: str = "20y", use_cache: bool = Tr
         return None
 
 
-def fetch_sp500_pe_best_effort(use_cache: bool = True) -> tuple[float | None, str]:
-    """Retrieve live S&P 500 (SPY ETF) P/E ratio from Yahoo Finance quote page, with multpl.com fallback."""
+def fetch_sp500_long_history(use_cache: bool = True) -> pd.Series | None:
+    """
+    Fetch continuous S&P 500 history back to 1913 by stitching:
+      1) Robert Shiller's public S&P Composite CSV (1913–1927 monthly)
+      2) Yahoo Finance ^GSPC max daily history (Dec 1927–present)
+    """
     _ensure_cache_dir()
-    cache_path = os.path.join(CACHE_DIR, "sp500_pe.json")
-    if use_cache and _is_cache_fresh(cache_path, max_age_hours=24.0):
+    yahoo_s = fetch_yahoo_series("^GSPC", range_str="max", use_cache=use_cache)
+    shiller_cache = os.path.join(CACHE_DIR, "shiller_sp500.csv")
+    shiller_text = None
+
+    if use_cache and _is_cache_fresh(shiller_cache, max_age_hours=168.0):
+        with open(shiller_cache, "r", encoding="utf-8") as f:
+            shiller_text = f.read()
+    else:
+        url = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
+        shiller_text = _curl_get(url, timeout=16, send_ua=False)
+        if shiller_text and "Date" in shiller_text[:60] and "SP500" in shiller_text[:60]:
+            with open(shiller_cache, "w", encoding="utf-8") as f:
+                f.write(shiller_text)
+        elif os.path.exists(shiller_cache) and os.path.getsize(shiller_cache) > 1000:
+            with open(shiller_cache, "r", encoding="utf-8") as f:
+                shiller_text = f.read()
+        else:
+            shiller_text = None
+
+    shiller_s = None
+    if shiller_text:
+        try:
+            df = pd.read_csv(io.StringIO(shiller_text))
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            df["SP500"] = pd.to_numeric(df["SP500"], errors="coerce")
+            df = df.dropna(subset=["Date", "SP500"])
+            df = df[df["Date"] >= pd.Timestamp("1913-01-01")].sort_values("Date")
+            if not df.empty:
+                shiller_s = pd.Series(df["SP500"].values, index=df["Date"].values, name="^GSPC")
+        except Exception:
+            shiller_s = None
+
+    if yahoo_s is not None and not yahoo_s.empty and shiller_s is not None and not shiller_s.empty:
+        first_y = yahoo_s.index.min()
+        pre = shiller_s[shiller_s.index < first_y]
+        combined = pd.concat([pre, yahoo_s]).sort_index()
+        return combined[~combined.index.duplicated(keep="last")]
+    return yahoo_s if (yahoo_s is not None and not yahoo_s.empty) else shiller_s
+
+
+def fetch_ndx_long_history(use_cache: bool = True) -> pd.Series | None:
+    """Stitch Yahoo ^NDX max history (1985-present) with 20y daily history for crisp 1Y-10Y detail."""
+    long_s = fetch_yahoo_series("^NDX", range_str="max", use_cache=use_cache, cache_suffix="_max")
+    daily_s = fetch_yahoo_series("^NDX", range_str="20y", use_cache=use_cache, cache_suffix="_20y")
+    if daily_s is not None and not daily_s.empty and long_s is not None and not long_s.empty:
+        pre = long_s[long_s.index < daily_s.index.min()]
+        combined = pd.concat([pre, daily_s]).sort_index()
+        return combined[~combined.index.duplicated(keep="last")]
+    return daily_s if (daily_s is not None and not daily_s.empty) else long_s
+
+
+def fetch_sp500_pe_best_effort(use_cache: bool = True) -> dict:
+    """
+    Retrieve both live S&P 500 Trailing P/E (TTM) and Forward 12M P/E (NTM).
+    Returns:
+      {
+        "trailing": (float | None, str),
+        "forward":  (float | None, str),
+      }
+    """
+    _ensure_cache_dir()
+    cache_path = os.path.join(CACHE_DIR, "sp500_pe_v2.json")
+    if use_cache and _is_cache_fresh(cache_path, max_age_hours=12.0):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            if cached.get("value"):
-                return cached.get("value"), cached.get("note", "Cached")
+            if cached.get("trailing_val") or cached.get("forward_val"):
+                return {
+                    "trailing": (cached.get("trailing_val"), cached.get("trailing_note", "Cached")),
+                    "forward": (cached.get("forward_val"), cached.get("forward_note", "Cached")),
+                }
         except Exception:
             pass
 
-    # Primary: Yahoo Finance SPY ETF page (reliable, zero-key)
+    trailing_val, trailing_note = None, "Unavailable"
+    forward_val, forward_note = None, "Unavailable"
+
+    # 0. Primary: Official State Street SPDR SPY Trust page (daily Trailing P/E + Forward FY1 P/E)
+    ssga_url = "https://www.ssga.com/us/en/intermediary/etfs/state-street-spdr-sp-500-etf-trust-spy"
+    ssga_html = _curl_get(ssga_url, timeout=14, send_ua=True)
+    if ssga_html:
+        mf = re.search(r"Price/Earnings Ratio FY1.{0,220}?([1-4][0-9]\.[0-9]{2})", ssga_html, re.I | re.S)
+        if mf:
+            val = float(mf.group(1))
+            if 8.0 < val < 45.0:
+                forward_val = val
+                forward_note = "SPY Forward P/E FY1 (State Street SPDR / FactSet)"
+        mt = re.search(r"Price/Earnings(?!\s+Ratio\s+FY1).{0,220}?([1-4][0-9]\.[0-9]{2})", ssga_html, re.I | re.S)
+        if mt:
+            val = float(mt.group(1))
+            if 8.0 < val < 60.0:
+                trailing_val = val
+                trailing_note = "SPY Trailing P/E TTM (State Street SPDR)"
+
+    if trailing_val is not None and forward_val is not None:
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump({"trailing_val": trailing_val, "trailing_note": trailing_note, "forward_val": forward_val, "forward_note": forward_note}, f)
+        return {"trailing": (trailing_val, trailing_note), "forward": (forward_val, forward_note)}
+
+    # 1. Fallback Trailing P/E (TTM) from Yahoo Finance SPY quote page
     html = _curl_get("https://finance.yahoo.com/quote/SPY/", timeout=10, send_ua=True)
     if html:
         m = re.search(r'(?:PE Ratio|P/E Ratio|trailingPE|peRatio)[^0-9]{0,60}([0-9]{2}\.[0-9]{1,2})', html, re.I)
         if m:
             val = float(m.group(1))
             if 5.0 < val < 80.0:
-                note = "SPY ETF P/E (Yahoo Finance)"
-                with open(cache_path, "w", encoding="utf-8") as f:
-                    json.dump({"value": val, "note": note}, f)
-                return val, note
+                trailing_val = val
+                trailing_note = "SPY ETF Trailing P/E (Yahoo Finance)"
 
-    # Fallback: multpl.com
-    html = _curl_get("https://www.multpl.com/s-p-500-pe-ratio", timeout=8, send_ua=False)
-    if html:
-        match = re.search(r"Current S&amp;P 500 PE Ratio is <strong>([0-9.]+)</strong>", html)
-        if not match:
-            match = re.search(r'id="current"[\s\S]{0,200}?([0-9]+\.[0-9]+)', html)
-        if match:
-            val = float(match.group(1))
-            if 5.0 < val < 80.0:
-                note = "S&P 500 Trailing P/E (multpl.com)"
-                with open(cache_path, "w", encoding="utf-8") as f:
-                    json.dump({"value": val, "note": note}, f)
-                return val, note
+    if trailing_val is None:
+        html_m = _curl_get("https://www.multpl.com/s-p-500-pe-ratio", timeout=8, send_ua=False)
+        if html_m:
+            match = re.search(r"Current S&amp;P 500 PE Ratio is <strong>([0-9.]+)</strong>", html_m)
+            if not match:
+                match = re.search(r'id="current"[\s\S]{0,200}?([0-9]+\.[0-9]+)', html_m)
+            if match:
+                val = float(match.group(1))
+                if 5.0 < val < 80.0:
+                    trailing_val = val
+                    trailing_note = "S&P 500 Trailing P/E (multpl.com)"
 
+    # 2. Forward 12M P/E (NTM) from MacroMicro (primary) or S&P Global / Koyfin fallback
+    mm_html = _curl_get("https://en.macromicro.me/series/20052/sp500-forward-pe-ratio", timeout=12, send_ua=True)
+    if mm_html:
+        for pat in (
+            r'Forward PE Ratio[^0-9]{0,120}?20\d{2}-\d{2}-\d{2}[^0-9]{0,60}?([1-4][0-9]\.[0-9]{1,2})',
+            r'"stat-val"[^>]*>\s*([1-4][0-9]\.[0-9]{1,2})',
+            r'class="val"[^>]*>\s*([1-4][0-9]\.[0-9]{1,2})',
+            r'US - S&amp;P 500 - Forward PE Ratio[\s\S]{0,400}?([1-4][0-9]\.[0-9]{1,2})',
+        ):
+            mf = re.search(pat, mm_html, re.I)
+            if mf:
+                val = float(mf.group(1))
+                if 8.0 < val < 45.0:
+                    forward_val = val
+                    forward_note = "S&P 500 Forward 12M P/E (MacroMicro)"
+                    break
+
+    # Fallback: S&P Global official sp-500-eps-est.xlsx (direct public file)
+    if forward_val is None:
+        spg_tmp = os.path.join(CACHE_DIR, "sp500_eps_est.xlsx.tmp")
+        spg_url = "https://www.spglobal.com/spdji/en/documents/additional-material/sp-500-eps-est.xlsx"
+        try:
+            proc = subprocess.run(
+                ["curl", "-sSL", "--max-time", "15", "-A", DEFAULT_HEADERS["User-Agent"], "-o", spg_tmp, spg_url],
+                capture_output=True,
+                timeout=18,
+            )
+            if proc.returncode == 0 and os.path.exists(spg_tmp) and os.path.getsize(spg_tmp) > 10000:
+                import openpyxl
+                wb = openpyxl.load_workbook(spg_tmp, data_only=True, read_only=True)
+                ws = wb[wb.sheetnames[0]]
+                for row in ws.iter_rows(max_row=60, max_col=12, values_only=True):
+                    row_txt = " ".join(str(c) for c in row if c is not None).lower()
+                    if "forward" in row_txt and ("p/e" in row_txt or "pe" in row_txt):
+                        for c in row:
+                            if isinstance(c, (int, float)) and 8.0 < float(c) < 45.0:
+                                forward_val = round(float(c), 2)
+                                forward_note = "S&P 500 Forward P/E (S&P Global)"
+                                break
+                    if forward_val is not None:
+                        break
+                wb.close()
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(spg_tmp):
+                try:
+                    os.remove(spg_tmp)
+                except Exception:
+                    pass
+
+    # Merge with stale cache if either side missed
     if os.path.exists(cache_path):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-            return cached.get("value"), cached.get("note", "Stale cache")
+                old = json.load(f)
+            if trailing_val is None and old.get("trailing_val"):
+                trailing_val = old["trailing_val"]
+                trailing_note = old.get("trailing_note", "Cached")
+            if forward_val is None and old.get("forward_val"):
+                forward_val = old["forward_val"]
+                forward_note = old.get("forward_note", "Cached")
         except Exception:
             pass
 
-    return None, "Unavailable (check source)"
+    if trailing_val is not None or forward_val is not None:
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "trailing_val": trailing_val,
+                    "trailing_note": trailing_note,
+                    "forward_val": forward_val,
+                    "forward_note": forward_note,
+                },
+                f,
+            )
+
+    return {
+        "trailing": (trailing_val, trailing_note),
+        "forward": (forward_val, forward_note),
+    }
 
 
 def fetch_rss_news(feeds: list[dict], max_per_feed: int = 5, use_cache: bool = True) -> list[dict]:
