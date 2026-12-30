@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from indicators import (
     AUX_SERIES,
     CALENDAR_EVENTS,
+    CHART_GUIDES,
     CHART_OVERLAYS,
     INDICATORS,
     MARKET_EVENTS,
@@ -185,6 +186,7 @@ def main():
         CALENDAR_EVENTS,
         monthly_calendar=monthly_calendar,
         market_events=MARKET_EVENTS,
+        chart_guides=CHART_GUIDES,
     )
 
     print("Syncing docs/ folder for GitHub Pages...")

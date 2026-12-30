@@ -18,6 +18,7 @@ def build_dashboard(
     calendar_events: list[dict],
     monthly_calendar: list[dict] | None = None,
     market_events: list[dict] | None = None,
+    chart_guides: list[dict] | None = None,
 ):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -31,6 +32,7 @@ def build_dashboard(
         "calendar": calendar_events,
         "monthly_calendar": monthly_calendar or [],
         "market_events": market_events or [],
+        "chart_guides": chart_guides or [],
     }
     data_json = json.dumps(payload, ensure_ascii=False)
 
@@ -752,11 +754,22 @@ function jumpToPillar(pid) {{
   renderMatrix();
 }}
 
+function jumpToPreset(oid) {{
+  document.querySelector('[data-tab="charts"]').click();
+  document.getElementById("chartMode").value = "overlay";
+  document.getElementById("overlaySelect").value = oid;
+  axisOverride = "auto";
+  setTimeout(renderChart, 50);
+}}
+
 function populateFilters() {{
   const opts = `<option value="all">All Pillars (전체 부문)</option>` +
     DATA.pillars.map(p => `<option value="${{p.id}}">${{p.name_en}} (${{p.name_kr}})</option>`).join("");
   document.getElementById("matrixPillar").innerHTML = opts;
-  document.getElementById("glossaryPillar").innerHTML = opts;
+  const glOpts = `<option value="all">All Pillars + Chart Guides (전체 + 차트 해석)</option>` +
+    `<option value="chart_guides">📊 Chart Reading Guides (차트 해석 가이드)</option>` +
+    DATA.pillars.map(p => `<option value="${{p.id}}">${{p.name_en}} (${{p.name_kr}})</option>`).join("");
+  document.getElementById("glossaryPillar").innerHTML = glOpts;
 
   document.getElementById("overlaySelect").innerHTML =
     DATA.overlays.map(o => `<option value="${{o.id}}">${{o.title_en}} — ${{o.title_kr}}</option>`).join("");
@@ -819,7 +832,31 @@ function renderMatrix() {{
 function renderGlossary() {{
   const q = document.getElementById("glossarySearch").value.trim().toLowerCase();
   const pf = document.getElementById("glossaryPillar").value;
-  const rows = DATA.indicators.filter(r => {{
+
+  const guides = (pf === "all" || pf === "chart_guides")
+    ? (DATA.chart_guides || []).filter(g => {{
+        if (!q) return true;
+        const hay = `${{g.title_en}} ${{g.title_kr}} ${{g.what_en}} ${{g.what_kr}} ${{g.how_en}} ${{g.how_kr}} ${{g.watch_en}} ${{g.watch_kr}}`.toLowerCase();
+        return hay.includes(q);
+      }})
+    : [];
+
+  const guideHtml = guides.map(g => `
+    <div class="gl-card" style="border-top:3px solid var(--accent);">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+        <div>
+          <h4>📊 ${{g.title_en}}</h4>
+          <span class="kr-title">${{g.title_kr}}</span>
+        </div>
+        <button class="pill-btn active" style="white-space:nowrap;" onclick="jumpToPreset('${{g.overlay_id}}')">📈 Open Chart</button>
+      </div>
+      <div class="gl-sec"><strong>Core Concept / 핵심 원리:</strong> ${{bi(g.what_en, g.what_kr)}}</div>
+      <div class="gl-sec"><strong>How to Read / 해석 방법:</strong> ${{bi(g.how_en, g.how_kr)}}</div>
+      <div class="gl-sec"><strong>Watchpoints / 주의 포인트:</strong> ${{bi(g.watch_en, g.watch_kr)}}</div>
+    </div>
+  `).join("");
+
+  const rows = (pf === "chart_guides") ? [] : DATA.indicators.filter(r => {{
     if (pf !== "all" && r.pillar !== pf) return false;
     if (q) {{
       const g = r.glossary;
@@ -829,7 +866,7 @@ function renderGlossary() {{
     return true;
   }});
 
-  document.getElementById("glossaryGrid").innerHTML = rows.map(r => {{
+  const indHtml = rows.map(r => {{
     const g = r.glossary;
     return `
       <div class="gl-card">
@@ -848,6 +885,8 @@ function renderGlossary() {{
       </div>
     `;
   }}).join("");
+
+  document.getElementById("glossaryGrid").innerHTML = guideHtml + indHtml;
 }}
 
 function openModal(id) {{

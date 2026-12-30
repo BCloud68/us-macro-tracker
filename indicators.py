@@ -1701,6 +1701,58 @@ MARKET_EVENTS = [
     {"date": "2023-03", "label_en": "SVB & AI Boom", "label_kr": "SVB·AI 랠리", "color": "#38bdf8"},
 ]
 
+# Curated Chart Reading Guides shown in the Glossary tab as quick study reminders
+CHART_GUIDES = [
+    {
+        "id": "guide_copper_gold",
+        "overlay_id": "copper_gold_vs_10y",
+        "title_en": "Copper/Gold Ratio vs. 10-Year Treasury Yield",
+        "title_kr": "구리/금 비율 vs. 10년 국채금리 해석법",
+        "what_en": "Copper ('Dr. Copper', industrial growth) divided by Gold (safe haven). Dividing the two cancels out dollar/inflation noise and isolates Growth Optimism vs. Fear.",
+        "what_kr": "경기 민감 금속인 구리(공격수)를 안전자산인 금(수비수)으로 나눈 비율입니다. 둘을 나누면 달러·물가 노이즈가 상쇄되고 순수하게 '실물 경기 기대 vs. 공포/안전선호'의 힘겨루기만 남습니다.",
+        "how_en": "Rising ratio = growth optimism → investors sell safe bonds → upward pressure on 10Y yields. Falling ratio = slowdown fear → bond buying → downward pressure on 10Y yields. Watch for wide divergences between the two lines.",
+        "how_kr": "비율 상승 = 경기 확장 기대 → 국채 매도 → 10년물 금리 상승 압력. 비율 하락 = 경기 둔화 우려 → 국채 매수 → 10년물 금리 하락(채권 가격 상승) 압력. 두 선이 크게 벌어지는 괴리(Divergence)가 핵심입니다.",
+        "watch_en": "Structural gold buying by central banks (fiscal-deficit hedge) and AI/grid copper demand can shift the absolute level lower/higher—focus on turning points in direction alongside Industrial Production and HY Spreads.",
+        "watch_kr": "최근 각국 중앙은행의 금 매수(분모 레벨업)와 AI 데이터센터 구리 수요 등 구조적 요인이 있으므로, 절대 숫자보다 '추세가 꺾이는 방향성'을 산업생산·하이일드 스프레드와 함께 확인하세요.",
+    },
+    {
+        "id": "guide_fed_liquidity",
+        "overlay_id": "liquidity_vs_sp500",
+        "title_en": "Fed Liquidity: S&P 500 vs. Fed Assets & ON RRP",
+        "title_kr": "연준 유동성 (총자산 & 역레포 RRP) 해석법",
+        "what_en": "Market Net Liquidity ≈ Fed Balance Sheet (QE/QT) minus Overnight Reverse Repo (ON RRP). Fed Assets add/drain liquidity; RRP is idle cash parked at the Fed, so falling RRP releases cash back into markets.",
+        "what_kr": "시장 순유동성은 대략 '연준 총자산(QE/QT) − 역레포(ON RRP)'로 봅니다. 연준 자산이 늘면 돈 공급, 줄면 회수이며, 반대로 RRP는 연준에 묶여 있던 돈이라 RRP가 줄어들수록 시장에 자금이 방출됩니다.",
+        "how_en": "During 2022–2025, QT shrank Fed Assets by ~$2.3T, but draining ON RRP released ~$2.2T back into markets—cushioning the shock and allowing equities to rally.",
+        "how_kr": "2022~2025년처럼 연준이 QT로 자산을 줄여도 역레포(RRP)에서 비슷한 규모로 돈이 빠져나오면 유동성 충격을 상쇄해 증시가 버틸 수 있었습니다.",
+        "watch_en": "Once ON RRP nears $0T, the free liquidity cushion is gone. From that point on, changes in Fed Total Assets directly impact bank reserves and equity liquidity sensitivity.",
+        "watch_kr": "RRP 잔고가 0에 가까워지면(쿠션 소진) 더 이상 추가 유동성 보너스가 없습니다. 이후에는 연준 총자산의 증감 방향이 은행 지급준비금과 주식시장에 훨씬 직접적으로 영향을 줍니다.",
+    },
+    {
+        "id": "guide_yield_curve",
+        "overlay_id": "recession_signal_sp500",
+        "title_en": "Yield Curve Inversion & Un-Inversion (10Y–2Y)",
+        "title_kr": "장단기 금리차 역전과 재역전(정상화) 해석법",
+        "what_en": "Inversion (10Y < 2Y, below 0%) means short rates are pinned high by Fed tightening while bond markets expect slower growth and future rate cuts—it is the 'storm forecast', not the storm itself.",
+        "what_kr": "역전(10년물 < 2년물, 0% 미만)은 연준 긴축으로 단기금리가 높은 가운데 채권시장이 향후 경기 둔화와 금리 인하를 예상한다는 '폭풍 예보(선행 경고)' 단계입니다.",
+        "how_en": "Major equity drawdowns historically cluster around un-inversion (crossing back above 0%), because that is when real economic slowdown arrives and 2Y yields plunge ahead of emergency Fed rate cuts.",
+        "how_kr": "실제 증시 변동성은 역전 기간보다 0% 위로 '재역전(정상화)'될 때 집중되는 경우가 많습니다. 경기 둔화가 현실화되며 연준의 금리 인하가 임박해 2년물 금리가 급락하기 때문입니다.",
+        "watch_en": "Distinguish Bull Steepening (2Y plunges on recession fear → bearish for stocks initially) from Bear Steepening (10Y surges on inflation/deficits). Always cross-check whether Unemployment and HY Spreads are rising simultaneously.",
+        "watch_kr": "2년물이 급락해 정상화되는 '침체형(Bull Steepening)'과 물가·부채 우려로 10년물이 치솟는 '물가·부채형(Bear Steepening)'을 구분해야 합니다. 반드시 실업률 반등과 HY 스프레드 확대를 함께 확인하세요.",
+    },
+    {
+        "id": "guide_finra_margin",
+        "overlay_id": "sp500_vs_margin_yoy",
+        "title_en": "FINRA Margin Debt: YoY % vs. Margin/GDP & Cash Cushion",
+        "title_kr": "미국 신용잔고 (YoY 증가율 vs. GDP 대비 비율) 해석법",
+        "what_en": "FINRA Margin Debt YoY (%) measures the speed of leverage growth, Margin Debt / GDP (%) measures total leverage weight vs. the economy, and Cash / Margin Ratio measures the brokerage cash cushion.",
+        "what_kr": "FINRA 신용잔고 YoY(%)는 빚이 늘어나는 '속도', Margin/GDP(%)는 경제 규모 대비 쌓인 빚의 '절대 무게', 예탁금/신용잔고 비율은 계좌 내 '현금 쿠션'을 뜻합니다.",
+        "how_en": "When YoY slows and balances dip off highs while Margin/GDP stays >3.5%–4.0% and Cash/Margin stays low (<40%), investors have taken their foot off the gas (early deleveraging) but total market leverage remains high and vulnerable.",
+        "how_kr": "YoY 증가율이 꺾이고 잔고가 고점에서 줄기 시작해도 Margin/GDP가 높고(3.5~4% 이상) 현금 쿠션이 얇다면(40% 미만), '과속에서 발을 뗀 디레버리징 초입이지만 여전히 충격에 취약한 고레버리지 구간'입니다.",
+        "watch_en": "Gradual cooling in positive YoY territory is healthy consolidation; a sharp drop below 0% (especially -10% to -15% YoY) historically signals forced deleveraging / margin-call selloffs.",
+        "watch_kr": "YoY가 플러스 구간에서 천천히 식으면 건강한 과열 해소지만, 0% 아래(특히 -10% ~ -15%)로 급락하면 역사적으로 반대매매(마진콜)를 동반한 본격 조정 신호로 나타나는 경우가 많습니다.",
+    },
+]
+
 # Official 2026–2027 US Macro Release Dates (Federal Reserve, BLS, BEA)
 OFFICIAL_RELEASES = [
     {"date": "2026-12-04", "time": "08:30 ET", "event_en": "Employment Situation (NFP, Nov 2026)", "event_kr": "비농업 고용보고서 (11월)", "impact": "High", "source": "BLS"},
