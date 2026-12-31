@@ -96,10 +96,16 @@ def main():
         bigtech_future = pool.submit(fetch_bigtech_sec_data, use_cache)
         pe_future = pool.submit(fetch_sp500_pe_best_effort, use_cache)
         news_future = pool.submit(fetch_rss_news, NEWS_FEEDS, 5, use_cache)
+        intraday_override = {"DGS10": "^TNX"}
         intraday_syms = [
-            (c["id"], c["symbol"] if c["source"] == "yahoo" else c["fallback_symbol"])
+            (
+                c["id"],
+                intraday_override[c["id"]]
+                if c["id"] in intraday_override
+                else (c["symbol"] if c["source"] == "yahoo" else c.get("fallback_symbol")),
+            )
             for c in INDICATORS
-            if c["id"] in ("SP500", "NDX", "RUT", "GOLD", "WTI_OIL", "DXY", "VIX", "MOVE")
+            if c["id"] in ("SP500", "NDX", "RUT", "GOLD", "WTI_OIL", "DXY", "USD_JPY", "VIX", "MOVE", "DGS10")
         ]
         intraday_futures = {
             pool.submit(lambda pair: (pair[0], fetch_yahoo_intraday(pair[1], use_cache=use_cache)), pair): pair[0]
