@@ -932,7 +932,81 @@ function getSeriesPoints(ind, rangeKey) {{
   else if (rangeKey === "3y") cutoff.setFullYear(cutoff.getFullYear() - 3);
   else if (rangeKey === "5y") cutoff.setFullYear(cutoff.getFullYear() - 5);
   else if (rangeKey === "10y") cutoff.setFullYear(cutoff.getFullYear() - 10);
-  return {{ pts: pts.filter(p => new Date(p.d) >= cutoff), isIntraday: false }};
+  const filtered = pts.filter(p => new Date(p.d) >= cutoff);
+  return {{ pts: filtered.length >= 2 ? filtered : pts.slice(-2), isIntraday: false }};
+}}
+
+function getAlignedSeries(items, rangeKey) {{
+  const allIntraday = (rangeKey === "1d") && items.every(x => x.ind.intraday_pts && x.ind.intraday_pts.length > 2);
+  if (allIntraday) {{
+    const maps = items.map(({{ ind, scale_factor }}) => {{
+      const sf = scale_factor || 1;
+      return new Map(ind.intraday_pts.map(p => [p.d, sf === 1 ? p.v : Number((p.v * sf).toFixed(4))]));
+    }});
+    const xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
+    const seriesData = maps.map(m => xKeys.map(k => m.has(k) ? m.get(k) : null));
+    return {{ xKeys, seriesData, pointRadii: seriesData.map(() => 0), rangeNote: "5-min intraday ET" }};
+  }}
+
+  const rawLists = items.map(x => x.ind.history_pts || []);
+  const useMonthlyKey = (rangeKey === "max");
+  const keyOf = (d) => (useMonthlyKey ? d.slice(0, 7) : d);
+  let rangeNote = "";
+  let filteredLists = rawLists;
+
+  if (rangeKey === "max") {{
+    const firstKeys = rawLists.filter(pts => pts.length).map(pts => pts[0].d.slice(0, 7)).sort();
+    const commonStart = firstKeys.length ? firstKeys[firstKeys.length - 1] : null;
+    if (commonStart) {{
+      const trimmed = rawLists.map(pts => pts.filter(p => p.d.slice(0, 7) >= commonStart));
+      if (trimmed.every((pts, idx) => pts.length >= Math.min(2, rawLists[idx].length))) {{
+        filteredLists = trimmed;
+        if (firstKeys[0] !== commonStart) {{
+          rangeNote = `Aligned to common history from ${{commonStart}}`;
+        }}
+      }}
+    }}
+  }} else {{
+    const lastDates = rawLists.filter(pts => pts.length).map(pts => new Date(pts[pts.length - 1].d).getTime());
+    const maxLast = lastDates.length ? new Date(Math.max(...lastDates)) : new Date();
+    let cutoff = new Date(maxLast);
+    if (rangeKey === "1d") cutoff.setDate(cutoff.getDate() - 7);
+    else if (rangeKey === "3m") cutoff.setMonth(cutoff.getMonth() - 3);
+    else if (rangeKey === "6m") cutoff.setMonth(cutoff.getMonth() - 6);
+    else if (rangeKey === "1y") cutoff.setFullYear(cutoff.getFullYear() - 1);
+    else if (rangeKey === "3y") cutoff.setFullYear(cutoff.getFullYear() - 3);
+    else if (rangeKey === "5y") cutoff.setFullYear(cutoff.getFullYear() - 5);
+    else if (rangeKey === "10y") cutoff.setFullYear(cutoff.getFullYear() - 10);
+
+    let autoExtended = false;
+    rawLists.forEach(pts => {{
+      if (!pts.length) return;
+      const need = (rangeKey === "1d" && pts.length >= 3) ? 3 : Math.min(2, pts.length);
+      const inWin = pts.filter(p => new Date(p.d) >= cutoff);
+      if (inWin.length < need) {{
+        const req = new Date(pts[pts.length - need].d);
+        if (req < cutoff) {{
+          cutoff = req;
+          autoExtended = true;
+        }}
+      }}
+    }});
+    filteredLists = rawLists.map(pts => pts.filter(p => new Date(p.d) >= cutoff));
+    if (rangeKey === "1d") {{
+      rangeNote = "1D intraday unavailable for macro series — showing latest aligned observations";
+    }} else if (autoExtended) {{
+      rangeNote = "Window auto-extended to include latest monthly/quarterly prints";
+    }}
+  }}
+
+  const maps = items.map(({{ scale_factor }}, idx) => {{
+    const sf = scale_factor || 1;
+    return new Map(filteredLists[idx].map(p => [keyOf(p.d), sf === 1 ? p.v : Number((p.v * sf).toFixed(4))]));
+  }});
+  const xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
+  const seriesData = maps.map(m => xKeys.map(k => m.has(k) ? m.get(k) : null));
+  const pointRadii = seriesData.map(arr => arr.filter(v => v !== null).length <= 15 ? 3 : 0);
+  return {{ xKeys, seriesData, pointRadii, rangeNote }};
 }}
 
 function getVisibleEvents(labels) {{
@@ -1180,23 +1254,15 @@ function renderChart() {{
       btnNorm.textContent = normActive ? "Index=100: ON" : "Index=100";
 
       const colors = ["#38bdf8", "#f59e0b"];
-      const maps = inds.map(ind => {{
-        const {{ pts }} = getSeriesPoints(ind, activeRange);
-        return new Map(pts.map(p => [keyOf(p.d), p.v]));
-      }});
-
-      let xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
-      if (normActive) {{
-        const firstKeys = maps.map(m => Array.from(m.keys()).sort()[0]).filter(Boolean);
-        const commonStart = firstKeys.sort()[firstKeys.length - 1];
-        if (commonStart) xKeys = xKeys.filter(m => m >= commonStart);
-      }}
+      const aligned = getAlignedSeries(inds.map(ind => ({{ ind, scale_factor: 1 }})), activeRange);
+      const xKeys = aligned.xKeys;
+      const d0 = aligned.seriesData[0];
+      const d1 = aligned.seriesData[1];
+      const pRad = aligned.pointRadii;
 
       const visEvents = getVisibleEvents(xKeys);
       renderEventStrip(visEvents);
 
-      const d0 = xKeys.map(m => maps[0].has(m) ? maps[0].get(m) : null);
-      const d1 = xKeys.map(m => maps[1].has(m) ? maps[1].get(m) : null);
       const autoShared = shouldShareScale(inds[0], inds[1], d0, d1);
       const sharedScale = !normActive && (axisOverride === "auto" ? autoShared : axisOverride === "shared");
       lastSharedScale = sharedScale;
@@ -1207,10 +1273,11 @@ function renderChart() {{
         : (sharedScale
           ? `<em>Same Scale / Shared Y-Axis (${{inds[0].unit}}, 동일 축 비교)</em>`
           : `<em>Dual-Axis mode (좌/우 이중 축 비교)</em>`);
+      const rangeNoteHtml = aligned.rangeNote ? ` <span style="color:var(--muted);font-size:0.78rem;">• ${{aligned.rangeNote}}</span>` : "";
       document.getElementById("chartNote").innerHTML =
         `<strong>Compare 2 Indicators:</strong> ` +
         inds.map((x, idx) => `<span style="color:${{colors[idx]}};font-weight:700;">${{x.name_en}}</span>`).join(" vs. ") +
-        ` — ` + modeNote;
+        ` — ` + modeNote + rangeNoteHtml;
 
       let datasets = [];
       let combinedLines = [];
@@ -1229,7 +1296,7 @@ function renderChart() {{
             data: normVals,
             yAxisID: "y",
             borderColor: colors[idx],
-            pointRadius: 0,
+            pointRadius: pRad[idx],
             borderWidth: 2,
             spanGaps: true,
           }};
@@ -1252,8 +1319,8 @@ function renderChart() {{
           : `<span class="th-pill neutral">Shared Y-Axis (${{inds[0].unit}}) — direct level &amp; spread comparison</span>`;
 
         datasets = [
-          {{ label: `${{inds[0].name_en}} (${{inds[0].unit}})`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
-          {{ label: `${{inds[1].name_en}} (${{inds[1].unit}})`, data: d1, yAxisID: "y", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[0].name_en}} (${{inds[0].unit}})`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: pRad[0], borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[1].name_en}} (${{inds[1].unit}})`, data: d1, yAxisID: "y", borderColor: colors[1], pointRadius: pRad[1], borderWidth: 2, spanGaps: true }},
         ];
         const bothVals = d0.concat(d1);
         scalesCfg.y = {{ type: (useLogScale && canUseLog(bothVals)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: "#e2e8f0" }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
@@ -1267,8 +1334,8 @@ function renderChart() {{
           : `<span class="th-pill neutral">Dual-Axis Compare — click Index=100 for relative % growth comparison</span>`;
 
         datasets = [
-          {{ label: `${{inds[0].name_en}} (L)`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: 0, borderWidth: 2, spanGaps: true }},
-          {{ label: `${{inds[1].name_en}} (R)`, data: d1, yAxisID: "y1", borderColor: colors[1], pointRadius: 0, borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[0].name_en}} (L)`, data: d0, yAxisID: "y", borderColor: colors[0], pointRadius: pRad[0], borderWidth: 2, spanGaps: true }},
+          {{ label: `${{inds[1].name_en}} (R)`, data: d1, yAxisID: "y1", borderColor: colors[1], pointRadius: pRad[1], borderWidth: 2, spanGaps: true }},
         ];
         scalesCfg.y = {{ type: (useLogScale && canUseLog(d0)) ? "logarithmic" : "linear", position: "left", ticks: {{ color: colors[0] }}, grid: {{ color: "rgba(148,163,184,0.1)" }} }};
         scalesCfg.y1 = {{ type: (useLogScale && canUseLog(d1)) ? "logarithmic" : "linear", position: "right", ticks: {{ color: colors[1] }}, grid: {{ drawOnChartArea: false }} }};
@@ -1308,16 +1375,13 @@ function renderChart() {{
     }})).filter(x => x.ind);
     if (!items.length) return;
 
-    const maps = items.map(({{ spec, ind }}) => {{
-      const pts = getSeriesPoints(ind, activeRange).pts;
-      const sf = spec.scale_factor || 1;
-      return new Map(pts.map(p => [keyOf(p.d), sf === 1 ? p.v : Number((p.v * sf).toFixed(4))]));
-    }});
-    const xKeys = Array.from(new Set(maps.flatMap(m => Array.from(m.keys())))).sort();
+    const aligned = getAlignedSeries(items.map(x => ({{ ind: x.ind, scale_factor: x.spec.scale_factor || 1 }})), activeRange);
+    const xKeys = aligned.xKeys;
+    const seriesData = aligned.seriesData;
+    const pRad = aligned.pointRadii;
     const visEvents = getVisibleEvents(xKeys);
     renderEventStrip(visEvents);
 
-    const seriesData = maps.map(m => xKeys.map(k => m.has(k) ? m.get(k) : null));
     const isTwoSeries = (items.length === 2);
 
     let sharedScale = false;
@@ -1346,7 +1410,8 @@ function renderChart() {{
     const scaleTag = sharedScale
       ? ` <span style="color:var(--accent);font-size:0.78rem;">[Same Scale / 동일 축]</span>`
       : ` <span style="color:var(--muted);font-size:0.78rem;">[Dual Axis / 좌·우 축]</span>`;
-    document.getElementById("chartNote").innerHTML = bi(ov.note_en, ov.note_kr) + scaleTag;
+    const rangeNoteHtml = aligned.rangeNote ? ` <span style="color:var(--muted);font-size:0.78rem;">• ${{aligned.rangeNote}}</span>` : "";
+    document.getElementById("chartNote").innerHTML = bi(ov.note_en, ov.note_kr) + scaleTag + rangeNoteHtml;
 
     if (combinedPills.length) {{
       pillsEl.innerHTML = combinedPills.map(p => `<span class="th-pill ${{p.cls}}">${{p.text}}</span>`).join("");
@@ -1371,7 +1436,7 @@ function renderChart() {{
         data: seriesData[idx],
         yAxisID: yId,
         borderColor: palette[idx % palette.length],
-        pointRadius: 0,
+        pointRadius: pRad[idx],
         borderWidth: 2,
         spanGaps: true,
       }};
