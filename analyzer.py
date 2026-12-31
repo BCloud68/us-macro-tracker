@@ -109,8 +109,8 @@ def _compute_metrics_for_series(s: pd.Series, cfg: dict) -> dict:
         v_1m = float(s.iloc[-2])
 
     unit = cfg.get("unit", "")
-    # For price indices/commodities, show % change; for rates/YoY %/spreads, show diff
-    is_price_like = unit in ("pts", "$", "ratio", "$T", "$B") and cfg.get("transform", "level") == "level"
+    # For price indices/commodities/FX, show % change; for rates/YoY %/spreads, show diff
+    is_price_like = unit in ("pts", "$", "¥", "ratio", "$T", "$B") and cfg.get("transform", "level") == "level"
 
     def calc_chg(old_val):
         if old_val is None or np.isnan(old_val):
@@ -280,6 +280,37 @@ def analyze_all(
         if not df_mmf.empty:
             series_by_id["MMF_TO_MKTCAP"] = (df_mmf["mmf"] / df_mmf["w"]) * 100.0
 
+    # 2e2. Fed Net Liquidity ($T) = Fed Total Assets ($T) - TGA ($T) - ON RRP ($T)
+    fed_a = series_by_id.get("FED_ASSETS_T")
+    tga_s = series_by_id.get("TGA_T")
+    rrp_s = series_by_id.get("RRP_B")
+    if fed_a is not None and tga_s is not None and not fed_a.empty and not tga_s.empty:
+        rrp_t = (rrp_s / 1000.0) if (rrp_s is not None and not rrp_s.empty) else pd.Series(0.0, index=fed_a.index)
+        df_nl = pd.concat([fed_a.rename("walcl"), tga_s.rename("tga"), rrp_t.rename("rrp")], axis=1).sort_index()
+        df_nl["rrp"] = df_nl["rrp"].ffill().fillna(0.0)
+        df_nl = df_nl.dropna(subset=["walcl", "tga"])
+        if not df_nl.empty:
+            series_by_id["NET_LIQUIDITY_T"] = df_nl["walcl"] - df_nl["tga"] - df_nl["rrp"]
+
+    # 2e3. Big Tech 4 (GOOGL, AMZN, MSFT, META) SEC EDGAR XBRL TTM CapEx, FCF & CapEx/OCF%
+    bigtech_map_keys = [
+        ("BIGTECH_CAPEX_B", "AUX_BIGTECH_CAPEX_B"),
+        ("BIGTECH_FCF_B", "AUX_BIGTECH_FCF_B"),
+        ("BIGTECH_CAPEX_OCF", "AUX_BIGTECH_CAPEX_OCF"),
+        ("GOOGL_CAPEX_B", "AUX_SEC_GOOGL_CAPEX_B"),
+        ("GOOGL_FCF_B", "AUX_SEC_GOOGL_FCF_B"),
+        ("AMZN_CAPEX_B", "AUX_SEC_AMZN_CAPEX_B"),
+        ("AMZN_FCF_B", "AUX_SEC_AMZN_FCF_B"),
+        ("MSFT_CAPEX_B", "AUX_SEC_MSFT_CAPEX_B"),
+        ("MSFT_FCF_B", "AUX_SEC_MSFT_FCF_B"),
+        ("META_CAPEX_B", "AUX_SEC_META_CAPEX_B"),
+        ("META_FCF_B", "AUX_SEC_META_FCF_B"),
+    ]
+    for target_id, aux_id in bigtech_map_keys:
+        bs = raw_series.get(aux_id)
+        if bs is not None and not bs.empty:
+            series_by_id[target_id] = bs.dropna().sort_index().astype(float)
+
     # 2f. S&P 500 Trailing & Forward P/E (current snapshots) & Implied ERP
     if isinstance(pe_info, dict):
         tr_pe_val, tr_pe_note = pe_info.get("trailing", (None, "Unavailable"))
@@ -391,6 +422,8 @@ def _fmt(r: dict, default="N/A") -> str:
     num = f"{v:,.{dec}f}"
     if unit == "$":
         return f"${num}"
+    if unit == "¥":
+        return f"¥{num}"
     if unit in ("$T", "$B"):
         return f"${num}{unit[1:]}"
     if unit in ("%", "%p", "x"):

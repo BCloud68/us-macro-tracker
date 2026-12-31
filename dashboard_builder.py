@@ -625,6 +625,7 @@ function fmtNum(v, unit, dec=2) {{
   if (v === null || v === undefined || Number.isNaN(v)) return "N/A";
   const s = Number(v).toLocaleString("en-US", {{ minimumFractionDigits: dec, maximumFractionDigits: dec }});
   if (unit === "$") return "$" + s;
+  if (unit === "¥") return "¥" + s;
   if (unit === "$T") return "$" + s + "T";
   if (unit === "$B") return "$" + s + "B";
   if (unit === "%" || unit === "%p" || unit === "x") return s + unit;

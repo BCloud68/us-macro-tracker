@@ -28,6 +28,7 @@ from indicators import (
     PILLARS,
 )
 from data_fetcher import (
+    fetch_bigtech_sec_data,
     fetch_finra_margin_data,
     fetch_fred_series,
     fetch_ndx_long_history,
@@ -92,6 +93,7 @@ def main():
             for aux in AUX_SERIES
         }
         finra_future = pool.submit(fetch_finra_margin_data, use_cache)
+        bigtech_future = pool.submit(fetch_bigtech_sec_data, use_cache)
         pe_future = pool.submit(fetch_sp500_pe_best_effort, use_cache)
         news_future = pool.submit(fetch_rss_news, NEWS_FEEDS, 5, use_cache)
         intraday_syms = [
@@ -119,6 +121,11 @@ def main():
             if fs is not None and not fs.empty:
                 raw_series[fk] = fs
 
+        bigtech_map = bigtech_future.result() or {}
+        for bk, bs in bigtech_map.items():
+            if bs is not None and not bs.empty:
+                raw_series[bk] = bs
+
         intraday_map = {}
         for fut in as_completed(intraday_futures):
             iid_i, ipts = fut.result()
@@ -144,6 +151,12 @@ def main():
         print(f"  [OK] {'FINRA_MARGIN_STATS':<22} ({len(fd):>5} mos, latest {str(fd.index[-1])[:10]})")
     else:
         print(f"  [--] {'FINRA_MARGIN_STATS':<22} (unavailable)")
+
+    if "AUX_BIGTECH_CAPEX_B" in raw_series:
+        bt = raw_series["AUX_BIGTECH_CAPEX_B"]
+        print(f"  [OK] {'BIGTECH4_SEC_EDGAR':<22} ({len(bt):>5} qtrs, latest {str(bt.index[-1])[:10]})")
+    else:
+        print(f"  [--] {'BIGTECH4_SEC_EDGAR':<22} (unavailable)")
 
     tr_v, tr_n = pe_info.get("trailing", (None, "Unavailable"))
     fw_v, fw_n = pe_info.get("forward", (None, "Unavailable"))

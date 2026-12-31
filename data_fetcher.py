@@ -590,3 +590,212 @@ def fetch_finra_margin_data(use_cache: bool = True) -> dict[str, pd.Series]:
         return out
     except Exception:
         return {}
+
+
+def _extract_sec_quarterly_series(
+    facts_data: dict,
+    tags: list[str],
+    use_abs: bool = False,
+) -> pd.Series:
+    """
+    Extract exact standalone quarterly USD cash-flow values from SEC EDGAR
+    companyfacts JSON (us-gaap), avoiding double-counting across YTD/FY filings:
+      1) Direct standalone quarters (70–105 day duration)
+      2) Derived standalone quarters from cumulative YTD/FY (160–380 days) by
+         subtracting the prior cumulative period sharing the same fiscal start date.
+    Snaps quarter-end dates to calendar quarter-end for cross-company alignment.
+    """
+    us_gaap = facts_data.get("facts", {}).get("us-gaap", {})
+    by_period: dict[tuple[str, str], tuple[str, float]] = {}
+
+    for tag in tags:
+        units = us_gaap.get(tag, {}).get("units", {}).get("USD", [])
+        if not units:
+            continue
+        for item in units:
+            form = str(item.get("form", ""))
+            if form not in ("10-Q", "10-K", "10-Q/A", "10-K/A"):
+                continue
+            s_str = item.get("start")
+            e_str = item.get("end")
+            val = item.get("val")
+            if not s_str or not e_str or val is None:
+                continue
+            filed = str(item.get("filed", ""))
+            key = (s_str, e_str)
+            prev = by_period.get(key)
+            if prev is None or filed >= prev[0]:
+                by_period[key] = (filed, float(val))
+
+    if not by_period:
+        return pd.Series(dtype=float)
+
+    direct_q: dict[pd.Timestamp, tuple[pd.Timestamp, float]] = {}
+    cumul_by_start: dict[pd.Timestamp, list[tuple[pd.Timestamp, float]]] = {}
+
+    for (s_str, e_str), (_filed, val) in by_period.items():
+        try:
+            s_dt = pd.Timestamp(s_str)
+            e_dt = pd.Timestamp(e_str)
+        except Exception:
+            continue
+        days = (e_dt - s_dt).days
+        if 70 <= days <= 105:
+            direct_q[e_dt] = (s_dt, val)
+        elif 160 <= days <= 380:
+            cumul_by_start.setdefault(s_dt, []).append((e_dt, val))
+
+    quarters: dict[pd.Timestamp, float] = {e_dt: v for e_dt, (_s, v) in direct_q.items()}
+
+    # Derive missing quarters (typically Q4 from FY - 9M, or Q2/Q3 from YTD)
+    for s_dt, entries in cumul_by_start.items():
+        entries.sort(key=lambda x: x[0])
+        # Include any Q1 standalone starting at the same fiscal start date
+        known_cum: dict[pd.Timestamp, float] = {
+            e_dt: v for e_dt, (qs_dt, v) in direct_q.items() if qs_dt == s_dt
+        }
+        for e_dt, cum_v in entries:
+            if e_dt not in quarters:
+                # Find closest prior cumulative end date ~1 quarter earlier (70-110 days)
+                best_prev = None
+                for pe_dt, pv in known_cum.items():
+                    gap = (e_dt - pe_dt).days
+                    if 70 <= gap <= 110:
+                        if best_prev is None or pe_dt > best_prev[0]:
+                            best_prev = (pe_dt, pv)
+                if best_prev is not None:
+                    quarters[e_dt] = cum_v - best_prev[1]
+            known_cum[e_dt] = cum_v
+
+    if not quarters:
+        return pd.Series(dtype=float)
+
+    rows = []
+    for e_dt, v in quarters.items():
+        q_end = e_dt + pd.offsets.QuarterEnd(0)
+        rows.append((q_end, abs(v) if use_abs else v))
+
+    df = pd.DataFrame(rows, columns=["d", "v"]).sort_values("d")
+    s = pd.Series(df["v"].values, index=df["d"].values)
+    s = s[~s.index.duplicated(keep="last")]
+    return s
+
+
+def fetch_bigtech_sec_data(use_cache: bool = True) -> dict[str, pd.Series]:
+    """
+    Fetch official quarterly OCF, CapEx, and FCF (TTM, $B) for Big Tech 4
+    (Alphabet, Amazon, Microsoft, Meta) from SEC EDGAR XBRL companyfacts API.
+    Zero API key, free public endpoint, 7-day local cache.
+    """
+    _ensure_cache_dir()
+    sec_headers = [
+        "-H", "User-Agent: USMacroTracker/1.0 (peter.macro.tracker@gmail.com)",
+        "-H", "Accept: application/json",
+    ]
+    companies = [
+        ("GOOGL", "0001652044"),
+        ("AMZN", "0001018724"),
+        ("MSFT", "0000789019"),
+        ("META", "0001326801"),
+    ]
+    ocf_tags = [
+        "NetCashProvidedByUsedInOperatingActivities",
+        "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+    ]
+    capex_tags = [
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "PaymentsToAcquireProductiveAssets",
+        "PaymentsForCapitalImprovements",
+    ]
+
+    out: dict[str, pd.Series] = {}
+    per_co_ocf: dict[str, pd.Series] = {}
+    per_co_capex: dict[str, pd.Series] = {}
+    fetched_live = False
+
+    for ticker, cik in companies:
+        cache_path = os.path.join(CACHE_DIR, f"sec_{ticker}.json")
+        data = None
+
+        if use_cache and _is_cache_fresh(cache_path, max_age_hours=168.0):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+
+        if data is None:
+            if fetched_live:
+                time.sleep(0.35)
+            url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+            tmp_path = cache_path + ".tmp"
+            try:
+                proc = subprocess.run(
+                    ["curl", "-sSL", "--compressed", "--max-time", "25"]
+                    + sec_headers
+                    + ["-o", tmp_path, url],
+                    capture_output=True,
+                    timeout=30,
+                )
+                fetched_live = True
+                if proc.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50000:
+                    with open(tmp_path, "r", encoding="utf-8") as f:
+                        parsed = json.load(f)
+                    if "facts" in parsed:
+                        os.replace(tmp_path, cache_path)
+                        data = parsed
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+        # Fallback to stale cache if offline
+        if data is None and os.path.exists(cache_path) and os.path.getsize(cache_path) > 50000:
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+
+        if not data:
+            continue
+
+        q_ocf = _extract_sec_quarterly_series(data, ocf_tags, use_abs=False)
+        q_capex = _extract_sec_quarterly_series(data, capex_tags, use_abs=True)
+        if q_ocf.empty or q_capex.empty:
+            continue
+
+        ttm_ocf_b = (q_ocf.rolling(4, min_periods=4).sum() / 1e9).dropna()
+        ttm_capex_b = (q_capex.rolling(4, min_periods=4).sum() / 1e9).dropna()
+        df_co = pd.concat([ttm_ocf_b.rename("ocf"), ttm_capex_b.rename("capex")], axis=1).dropna()
+        if df_co.empty:
+            continue
+
+        ttm_fcf_b = df_co["ocf"] - df_co["capex"]
+        per_co_ocf[ticker] = df_co["ocf"]
+        per_co_capex[ticker] = df_co["capex"]
+
+        out[f"AUX_SEC_{ticker}_OCF_B"] = df_co["ocf"].rename(f"AUX_SEC_{ticker}_OCF_B")
+        out[f"AUX_SEC_{ticker}_CAPEX_B"] = df_co["capex"].rename(f"AUX_SEC_{ticker}_CAPEX_B")
+        out[f"AUX_SEC_{ticker}_FCF_B"] = ttm_fcf_b.rename(f"AUX_SEC_{ticker}_FCF_B")
+
+    # Combined Big Tech 4 on common quarters where all 4 companies have reported
+    if len(per_co_ocf) == 4 and len(per_co_capex) == 4:
+        df_ocf_all = pd.concat(per_co_ocf.values(), axis=1).dropna()
+        df_capex_all = pd.concat(per_co_capex.values(), axis=1).dropna()
+        common_idx = df_ocf_all.index.intersection(df_capex_all.index)
+        if len(common_idx) > 0:
+            tot_ocf = df_ocf_all.loc[common_idx].sum(axis=1)
+            tot_capex = df_capex_all.loc[common_idx].sum(axis=1)
+            tot_fcf = tot_ocf - tot_capex
+            capex_ocf_pct = (tot_capex / tot_ocf.replace(0, pd.NA)) * 100.0
+            out["AUX_BIGTECH_OCF_B"] = tot_ocf.rename("AUX_BIGTECH_OCF_B")
+            out["AUX_BIGTECH_CAPEX_B"] = tot_capex.rename("AUX_BIGTECH_CAPEX_B")
+            out["AUX_BIGTECH_FCF_B"] = tot_fcf.rename("AUX_BIGTECH_FCF_B")
+            out["AUX_BIGTECH_CAPEX_OCF"] = capex_ocf_pct.dropna().rename("AUX_BIGTECH_CAPEX_OCF")
+
+    return out
