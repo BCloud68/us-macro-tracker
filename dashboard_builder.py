@@ -189,7 +189,8 @@ def build_dashboard(
   .chart-box {{ position: relative; height: 440px; width: 100%; margin-top: 12px; }}
   .compare-row {{ display: none; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }}
   .compare-row.open {{ display: flex; }}
-  .compare-row select {{ background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 0.84rem; }}
+  .compare-row select, .compare-row input {{ background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 0.84rem; }}
+  .controls input.chart-search, .compare-row input.chart-search {{ flex: 0 1 215px; min-width: 165px; max-width: 245px; }}
   .event-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }}
   .event-chip {{ font-size: 0.74rem; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: #e2e8f0; display: inline-flex; align-items: center; gap: 5px; }}
   .event-dot {{ width: 7px; height: 7px; border-radius: 50%; display: inline-block; }}
@@ -365,6 +366,7 @@ def build_dashboard(
           <option value="single">Single / Compare 2 (개별 · 2개 비교)</option>
         </select>
         <select id="overlaySelect"></select>
+        <input type="text" id="singleSearch" class="chart-search" style="display:none;" placeholder="🔍 Search indicator (EN / KR / ticker)..." />
         <select id="singleSelect" style="display:none;"></select>
         <div style="display:flex;gap:4px;flex-wrap:wrap;margin-left:auto;align-items:center;">
           <button class="pill-btn" id="btnDelta" title="Click any 2 points on the chart to measure change (Delta)">📏 Delta</button>
@@ -385,6 +387,7 @@ def build_dashboard(
       </div>
       <div id="compareRow" class="compare-row">
         <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">Compare with (Optional):</span>
+        <input type="text" id="compareSearch2" class="chart-search" placeholder="🔍 Search 2nd indicator..." />
         <select id="compareSelect2"></select>
       </div>
       <div id="chartNote" style="font-size:0.84rem;color:#cbd5e1;margin-top:4px;"></div>
@@ -763,6 +766,45 @@ function jumpToPreset(oid) {{
   setTimeout(renderChart, 50);
 }}
 
+let chartIndicators = [];
+
+function filterIndicatorSelect(selectId, query, allowBlank) {{
+  const sel = document.getElementById(selectId);
+  const prevVal = sel.value;
+  const q = (query || "").trim().toLowerCase();
+  const matched = q
+    ? chartIndicators.filter(x => {{
+        const hay = `${{x.name_en}} ${{x.name_kr}} ${{x.full_name_en || ""}} ${{x.full_name_kr || ""}} ${{x.symbol || ""}} ${{x.id}} ${{x.pillar || ""}}`.toLowerCase();
+        return hay.includes(q);
+      }})
+    : chartIndicators;
+
+  const indOpts = matched.map(x => `<option value="${{x.id}}">${{x.name_en}} (${{x.name_kr}})</option>`).join("");
+  if (allowBlank) {{
+    const blankLbl = q
+      ? `+ Compare with 2nd Indicator (${{matched.length}} match${{matched.length === 1 ? "" : "es"}})`
+      : `+ Compare with 2nd Indicator (Optional / 비교 지표 선택)`;
+    sel.innerHTML = `<option value="">${{blankLbl}}</option>` + indOpts;
+    if (prevVal && matched.some(x => x.id === prevVal)) {{
+      sel.value = prevVal;
+    }} else {{
+      sel.value = "";
+    }}
+  }} else {{
+    if (!matched.length) {{
+      sel.innerHTML = `<option value="" disabled selected>No matching indicators / 일치하는 지표 없음</option>`;
+    }} else {{
+      sel.innerHTML = indOpts;
+      if (prevVal && matched.some(x => x.id === prevVal)) {{
+        sel.value = prevVal;
+      }} else {{
+        sel.value = matched[0].id;
+      }}
+    }}
+  }}
+  return sel.value !== prevVal;
+}}
+
 function populateFilters() {{
   const opts = `<option value="all">All Pillars (전체 부문)</option>` +
     DATA.pillars.map(p => `<option value="${{p.id}}">${{p.name_en}} (${{p.name_kr}})</option>`).join("");
@@ -775,14 +817,11 @@ function populateFilters() {{
   document.getElementById("overlaySelect").innerHTML =
     DATA.overlays.map(o => `<option value="${{o.id}}">${{o.title_en}} — ${{o.title_kr}}</option>`).join("");
 
-  const withHist = DATA.indicators.filter(x => x.history_pts && x.history_pts.length > 5);
-  const indOpts = withHist.map(x => `<option value="${{x.id}}">${{x.name_en}} (${{x.name_kr}})</option>`).join("");
+  chartIndicators = DATA.indicators.filter(x => x.history_pts && x.history_pts.length > 5);
+  filterIndicatorSelect("singleSelect", "", false);
   const s1 = document.getElementById("singleSelect");
-  s1.innerHTML = indOpts;
-  if (withHist.some(x => x.id === "SP500")) s1.value = "SP500";
-
-  document.getElementById("compareSelect2").innerHTML =
-    `<option value="">+ Compare with 2nd Indicator (Optional / 비교 지표 선택)</option>` + indOpts;
+  if (chartIndicators.some(x => x.id === "SP500")) s1.value = "SP500";
+  filterIndicatorSelect("compareSelect2", "", true);
 }}
 
 function renderMatrix() {{
@@ -1167,6 +1206,7 @@ function renderChart() {{
   deltaB = null;
   const mode = document.getElementById("chartMode").value;
   document.getElementById("overlaySelect").style.display = mode === "overlay" ? "inline-block" : "none";
+  document.getElementById("singleSearch").style.display = mode === "single" ? "inline-block" : "none";
   document.getElementById("singleSelect").style.display = mode === "single" ? "inline-block" : "none";
   document.getElementById("compareRow").classList.toggle("open", mode === "single");
 
@@ -1590,6 +1630,28 @@ document.getElementById("chartMode").addEventListener("change", resetAxisAndRend
 document.getElementById("overlaySelect").addEventListener("change", resetAxisAndRender);
 document.getElementById("singleSelect").addEventListener("change", resetAxisAndRender);
 document.getElementById("compareSelect2").addEventListener("change", resetAxisAndRender);
+document.getElementById("singleSearch").addEventListener("input", (e) => {{
+  const changed = filterIndicatorSelect("singleSelect", e.target.value, false);
+  if (changed && document.getElementById("singleSelect").value) resetAxisAndRender();
+}});
+document.getElementById("singleSearch").addEventListener("keydown", (e) => {{
+  if (e.key === "Escape") {{
+    e.target.value = "";
+    const changed = filterIndicatorSelect("singleSelect", "", false);
+    if (changed && document.getElementById("singleSelect").value) resetAxisAndRender();
+  }}
+}});
+document.getElementById("compareSearch2").addEventListener("input", (e) => {{
+  const changed = filterIndicatorSelect("compareSelect2", e.target.value, true);
+  if (changed) resetAxisAndRender();
+}});
+document.getElementById("compareSearch2").addEventListener("keydown", (e) => {{
+  if (e.key === "Escape") {{
+    e.target.value = "";
+    const changed = filterIndicatorSelect("compareSelect2", "", true);
+    if (changed) resetAxisAndRender();
+  }}
+}});
 document.getElementById("btnAxisMode").addEventListener("click", () => {{
   axisOverride = lastSharedScale ? "dual" : "shared";
   renderChart();
